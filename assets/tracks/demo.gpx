@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="PixelLink mock" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Synthetic field walk, 2025-06-15</name>
+    <trkseg>
+      <trkpt lat="31.2100" lon="121.4100"><ele>6</ele><time>2025-06-15T01:00:00Z</time></trkpt>
+      <trkpt lat="31.2110" lon="121.4120"><ele>8</ele><time>2025-06-15T01:02:00Z</time></trkpt>
+      <trkpt lat="31.2120" lon="121.4130"><ele>7</ele><time>2025-06-15T01:04:00Z</time></trkpt>
+      <trkpt lat="31.2130" lon="121.4150"><ele>9</ele><time>2025-06-15T01:06:00Z</time></trkpt>
+    </trkseg>
+    <trkseg>
+      <trkpt lat="31.2180" lon="121.4190"><ele>5</ele><time>2025-06-15T01:12:00Z</time></trkpt>
+      <trkpt lat="31.2190" lon="121.4200"><ele>7</ele><time>2025-06-15T01:14:00Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

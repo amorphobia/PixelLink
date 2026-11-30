@@ -1,0 +1,10 @@
+* text=auto
+*.dart text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jpg binary
+*.png binary
+*.ico binary
+*.jar binary
