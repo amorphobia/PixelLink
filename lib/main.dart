@@ -53,6 +53,7 @@ class _PixelLinkAppState extends State<PixelLinkApp>
     if (!_hasUsb ||
         _changingSource ||
         _workspace.importing ||
+        _workspace.disconnecting ||
         usb == _workspace.isUsb) {
       return;
     }
@@ -83,6 +84,7 @@ class _PixelLinkAppState extends State<PixelLinkApp>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
+    _workspace.setForeground(_foreground);
     _updateLivePermission();
   }
 
@@ -234,7 +236,9 @@ class _PixelLinkAppState extends State<PixelLinkApp>
                                     workspace: _workspace,
                                     showSourcePicker: _hasUsb,
                                     onSwitchSource:
-                                        _changingSource || _workspace.importing
+                                        _changingSource ||
+                                            _workspace.importing ||
+                                            _workspace.disconnecting
                                         ? null
                                         : _switchSource,
                                   ),

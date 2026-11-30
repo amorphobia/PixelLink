@@ -6,12 +6,17 @@ import 'workspace.dart';
 String usbStatus(Workspace w) {
   final usb = w.usb!;
   return switch (usb.phase) {
-    IosCameraPhase.idle => 'USB 检测尚未启动',
+    IosCameraPhase.idle => w.usbStopNotice ?? 'USB 检测尚未启动',
     IosCameraPhase.authorizing => '正在请求相机访问权限',
-    IosCameraPhase.waiting => usb.devices.isEmpty ? '等待插入 USB 相机' : '请选择要连接的相机',
+    IosCameraPhase.waiting =>
+      usb.devices.isEmpty ? '等待插入 USB 相机' : '选择相机以读取存储卡',
     IosCameraPhase.connecting => '正在打开相机会话',
     IosCameraPhase.reading => '正在读取相机存储卡',
     IosCameraPhase.ready => w.catalogLoading ? '正在读取相机目录' : 'USB 相机已连接',
+    IosCameraPhase.releasing =>
+      usb.pendingDevice == null ? '正在停止 USB 检测' : '正在关闭读卡会话并停止 USB 检测',
+    IosCameraPhase.releaseFailed =>
+      usb.pendingDevice == null ? '停止 USB 检测失败' : '释放机身未完成',
     IosCameraPhase.denied => '相机访问权限被拒绝，请检查 iOS 设置后重试',
     IosCameraPhase.error => 'USB 相机会话出错',
   };
@@ -26,14 +31,14 @@ class UsbSessionPanel extends StatelessWidget {
     final w = workspace;
     final usb = w.usb!;
     final device = usb.device ?? usb.pendingDevice;
-    final inSession =
-        usb.connected ||
-        usb.phase == IosCameraPhase.connecting ||
-        usb.phase == IosCameraPhase.reading;
+    final inSession = usb.connected || usb.pendingDevice != null;
+    final releasing = w.disconnecting || usb.phase == IosCameraPhase.releasing;
+    final failedRelease = usb.phase == IosCameraPhase.releaseFailed;
     final waiting =
         usb.phase == IosCameraPhase.authorizing ||
         usb.phase == IosCameraPhase.connecting ||
         usb.phase == IosCameraPhase.reading ||
+        releasing ||
         w.catalogLoading;
     return Card.outlined(
       margin: EdgeInsets.zero,
@@ -54,22 +59,40 @@ class UsbSessionPanel extends StatelessWidget {
                     ? '目录已读，未找到 JPEG 或 CR2 文件。'
                     : '已读取 ${w.photos.length} 个文件，可在照片页浏览。',
               ),
+            if (inSession || failedRelease || w.usbStopNotice != null)
+              const Text(
+                '使用机身快门前先结束读卡。若机身仍显示 BUSY，请拔下 USB 线。拍完后确认已接线，再检测相机读取存储卡。',
+              ),
             const SizedBox(height: 10),
             if (inSession)
               OutlinedButton.icon(
-                onPressed: w.disconnecting ? null : w.disconnect,
+                onPressed: releasing ? null : w.disconnect,
                 icon: const Icon(Icons.link_off),
-                label: const Text('断开 USB 相机'),
+                label: Text(failedRelease ? '重试释放机身' : '释放机身以拍摄'),
               )
-            else
+            else if (!failedRelease)
               OutlinedButton.icon(
-                onPressed: w.busy || waiting ? null : w.connect,
+                onPressed: w.busy || waiting || releasing ? null : w.connect,
                 icon: const Icon(Icons.usb),
                 label: Text(
-                  usb.phase == IosCameraPhase.idle ? '检测 USB 相机' : '重新检测',
+                  usb.phase == IosCameraPhase.idle && w.usbStopNotice == null
+                      ? '检测 USB 相机'
+                      : '重新检测 USB 相机',
                 ),
               ),
-            if (!inSession)
+            if (!inSession && usb.phase != IosCameraPhase.idle)
+              TextButton.icon(
+                onPressed: releasing ? null : w.stopUsbDetection,
+                icon: const Icon(Icons.stop_circle_outlined),
+                label: Text(failedRelease ? '重试停止 USB 检测' : '停止 USB 检测'),
+              ),
+            if (failedRelease)
+              TextButton.icon(
+                onPressed: w.busy || releasing ? null : w.redetectAfterReplug,
+                icon: const Icon(Icons.usb),
+                label: const Text('已拔插，重新检测'),
+              ),
+            if (!inSession && usb.phase == IosCameraPhase.waiting)
               for (final (index, found) in usb.devices.indexed)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -77,13 +100,13 @@ class UsbSessionPanel extends StatelessWidget {
                   title: Text(found.model),
                   subtitle: Text(
                     [
-                      'USB 设备 ${index + 1}',
+                      '读取存储卡 · USB 设备 ${index + 1}',
                       if (found.vendorId != null && found.productId != null)
                         '${_hex(found.vendorId!)}:${_hex(found.productId!)}',
                     ].join(' · '),
                   ),
                   trailing: const Icon(Icons.link),
-                  enabled: !w.busy && !waiting,
+                  enabled: !w.busy && !waiting && !releasing,
                   onTap: () => w.connectDevice(found),
                 ),
           ],

@@ -22,6 +22,10 @@ GPX 的时间需要显式时区。先匹配已有定位点，仅当同一段内�
 
 ## iOS 真机验证顺序
 
+Kiss X5（USB `04a9:3218`）已在 iPhone 上完成两次打开会话和列目录，也能看到卡上已有照片。构建 2 在用户手动断开后仍出现机身 `busy`，拔线可恢复。该版日志未记录预览请求结束和系统关闭会话的回调，无法由日志划定相机被占用的时间。构建 3 的对照步骤见 [README](../README.md#如果机身显示-busy)。
+
+Canon 的 EOS Utility 2 手册第 58 页给出了在电脑端打开拍摄窗口后按机身快门的操作。该流程使用 Canon 的联机拍摄模式。PixelLink 当前通过 iOS ImageCaptureCore 打开内容浏览会话，关闭回调能确认该会话的结果。机身结束 USB 通信、恢复快门的时机需要分别实测。[Canon EOS Utility 2 手册](https://gdlp01.c-wss.com/gds/0/0300014680/01/eu-2-14-00-w-im-en.pdf#page=59) · [Apple 关闭设备会话](https://developer.apple.com/documentation/imagecapturecore/icdevice/requestclosesession(options:completion:))
+
 1. **本次验证授权与发现。** 使用个人签名安装应用，记录 iPhone、iOS、相机固件、线材、转接器及供电条件。先在未插线时开始检测，再插入相机。另试一次先接相机后开始检测。记录系统用途提示、允许或拒绝后的状态。若系统拒绝，记录可导出的错误，再判断是否与转接器、系统版本或个人签名有关。[Apple ImageCaptureCore](https://developer.apple.com/documentation/imagecapturecore)
 2. **本次验证会话、目录与重连。** 选择真实机身，核对系统报告的型号和相机卡上的 JPEG、CR2。记录从选择到显示完整目录的大致时间。分别在读卡中和目录就绪后拔线，再插回相机，检查是否清掉旧会话并重新枚举。用另一台设备或手动停止监听时，确认应用不会误接。USB 枚举与打开会话属于不同步骤，完整目录由 ImageCaptureCore 的目录就绪回调确认。[Apple 目录就绪回调](https://developer.apple.com/documentation/imagecapturecore/iccameradevicedelegate/devicedidbecomeready(withcompletecontentcatalog:))
 

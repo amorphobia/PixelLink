@@ -8,24 +8,39 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   weak var owner: USBCameraBrowser?
   let entry: USBDeviceEntry
   let token: Int
+  weak var scanner: ICDeviceBrowser?
+  let monitor: Int?
+  private(set) var manualRelease = false
   private var opening: FlutterResult?
   private var openPending = true
   private var opened = false
   private var complete = false
   private var ended = false
-  private var closeRequested = false
+  private var closeOperation: UUID?
+  private var closeDeadline: DispatchWorkItem?
+  private var releaseWaiters: [FlutterResult] = []
+  private var releaseUnconfirmed = false
+  private var retired = false
+  private var sawClose = false
+  private var lastDeviceError: (signature: String, uptime: TimeInterval)?
   private var openDeadline: DispatchWorkItem?
   private var catalogNotice: DispatchWorkItem?
   private var rows: [[String: Any]]?
   private var files: [String: ICCameraFile] = [:]
   private let dates = ISO8601DateFormatter()
-  private let previews = CameraPreviews()
+  private lazy var previews = CameraPreviews { [weak self] message in
+    guard let self else { return }
+    self.owner?.emit("log", ["session": self.token, "message": message])
+  }
   var isReady: Bool { opened && complete && !ended }
 
-  init(owner: USBCameraBrowser, entry: USBDeviceEntry, token: Int, result: @escaping FlutterResult) {
+  init(owner: USBCameraBrowser, entry: USBDeviceEntry, token: Int, scanner: ICDeviceBrowser?,
+       monitor: Int?, result: @escaping FlutterResult) {
     self.owner = owner
     self.entry = entry
     self.token = token
+    self.scanner = scanner
+    self.monitor = monitor
     opening = result
   }
 
@@ -44,15 +59,24 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   }
 
   private func didOpen(_ error: Error?) {
-    guard openPending else { return }
+    guard openPending, !retired else { return }
     openPending = false
     if let error {
-      if ended { abandon(); return }
-      owner?.end(self, reason: "error", error: cameraError("openFailed", "打开相机会话失败 · \(cameraErrorCode(error))"), close: false)
+      if ended {
+        settle("notOpen", note: "打开相机会话未成功 · \(cameraErrorCode(error))")
+        return
+      }
+      owner?.end(self, reason: "error", error: cameraOperationError(error, fallback: "openFailed", operation: "打开相机会话失败"), close: false)
       return
     }
     opened = true
-    if ended { closeDevice(); return }
+    if ended {
+      // A late success after an open timeout is still a real new session.
+      // Always submit a close even if hasOpenSession has not caught up yet.
+      releaseUnconfirmed = false
+      awaitClose()
+      return
+    }
     owner?.emit("sessionOpened", ["session": token, "message": "相机会话已打开，等候完整目录"])
     finishIfReady()
   }
@@ -65,42 +89,108 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
     reply(nil)
   }
 
-  func invalidate(_ error: FlutterError, close: Bool) {
+  func waitForRelease(_ result: @escaping FlutterResult) {
+    if !manualRelease, openPending { owner?.releaseLog(self, "已收到手动释放请求，等待系统返回打开结果") }
+    manualRelease = true
+    releaseWaiters.append(result)
+    if ended { awaitClose() }
+  }
+
+  func invalidate(_ error: FlutterError, close: Bool, reason: String) {
     ended = true
     openDeadline?.cancel()
     catalogNotice?.cancel()
-    previews.cancel(error)
+    previews.cancel(error, endSession: true)
     rows = nil
     files.removeAll()
     let reply = opening
     opening = nil
     reply?(error)
-    if !close {
-      abandon()
-    } else if !openPending {
-      closeDevice()
+    if close {
+      awaitClose()
+    } else if reason == "removed" {
+      removed()
+    } else if sawClose {
+      settle("closed", note: "ImageCaptureCore 已确认会话关闭")
+    } else {
+      settle("notOpen", note: "ImageCaptureCore 工作区已结束，未取得成功关闭回执")
     }
-    // If opening, wait for its completion before issuing a close. Reopening
-    // this very same device is blocked until it has finished closing.
   }
 
-  private func closeDevice() {
-    guard !closeRequested else { return }
-    closeRequested = true
+  /// If a read or an open is still in flight, an app-side timeout says nothing
+  /// about the camera. Keep the reservation on that camera until a real
+  /// callback, observed no-session state, or physical removal resolves it.
+  private func awaitClose() {
+    guard !retired else { return }
+    if releaseUnconfirmed, !openPending, !entry.camera.hasOpenSession {
+      settle("notOpen", note: "ImageCaptureCore 当前报告没有已开会话，未收到成功关闭回执")
+      return
+    }
+    if closeDeadline == nil {
+      let timer = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        let note = "15 秒内未收到 ImageCaptureCore 关闭确认，可重试释放或拔下数据线"
+        self.settle(nil, note: note, error: cameraError("timeout", note))
+      }
+      closeDeadline = timer
+      DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timer)
+    }
+    guard !openPending, closeOperation == nil else { return }
+    let operation = UUID()
+    closeOperation = operation
+    owner?.releaseLog(self, "已请求 ImageCaptureCore 关闭会话")
     entry.camera.requestCloseSession(options: nil) { [weak self] error in
       cameraMain {
-        guard let self else { return }
-        if let error {
-          self.owner?.emit("log", ["message": "关闭相机会话返回 · \(cameraErrorCode(error))"])
-        }
-        self.abandon()
+        guard let self, self.closeOperation == operation else { return }
+        self.closed(error)
       }
     }
   }
 
-  func abandon() {
-    if entry.camera.delegate === self { entry.camera.delegate = nil }
-    owner?.retired(self)
+  private func closed(_ error: Error?) {
+    guard !retired else { return }
+    closeOperation = nil
+    if let error {
+      let failure = cameraOperationError(error, fallback: "closeFailed", operation: "ImageCaptureCore 关闭未确认")
+      settle(nil, note: failure.message ?? "关闭未确认", error: failure)
+    } else {
+      settle("closed", note: "ImageCaptureCore 已确认关闭会话")
+    }
+  }
+
+  func removed() {
+    settle("removed", note: "USB 设备已实际移除，结束等待会话关闭")
+  }
+
+  func reconcileRediscovery(_ camera: ICCameraDevice, scanner current: ICDeviceBrowser?) {
+    guard !retired, releaseUnconfirmed, current != nil, scanner !== current else { return }
+    if camera !== entry.camera {
+      settle("stale", note: "新一轮 USB 发现取得不同设备对象；作废旧对象的未确认关闭请求")
+    } else if !openPending && !camera.hasOpenSession {
+      settle("notOpen", note: "重新发现时 ImageCaptureCore 报告该对象已无打开的会话")
+    }
+  }
+
+  private func settle(_ outcome: String?, note: String, error: FlutterError? = nil) {
+    guard !retired else { return }
+    closeDeadline?.cancel()
+    closeDeadline = nil
+    if outcome != nil {
+      retired = true
+      closeOperation = nil
+      if entry.camera.delegate === self { entry.camera.delegate = nil }
+    } else {
+      releaseUnconfirmed = true
+    }
+    let replies = releaseWaiters
+    releaseWaiters.removeAll()
+    let receipt: Any = owner?.releaseResult(self, outcome: outcome, error: error, note: note)
+      ?? cameraError("disconnected", "USB 工作区已释放")
+    replies.forEach { $0(receipt) }
+  }
+
+  func cancelPreviews() {
+    previews.cancel(cameraError("cancelled", "已取消本次 USB 预览"), endSession: false)
   }
 
   func list(_ result: FlutterResult) {
@@ -198,16 +288,30 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
     cameraMain {
       guard device === self.entry.camera else { return }
       if self.ended {
-        if !self.openPending { self.abandon() }
+        if !self.openPending, self.closeOperation != nil { self.closed(error) }
         return
       }
+      self.sawClose = error == nil
       let msg = error.map { "相机会话已关闭 · \(cameraErrorCode($0))" } ?? "相机会话已关闭"
-      self.owner?.end(self, reason: "error", error: cameraError("disconnected", msg), close: self.openPending)
+      self.owner?.end(self, reason: "error", error: cameraError("disconnected", msg),
+                      close: self.openPending || (error != nil && self.entry.camera.hasOpenSession))
+    }
+  }
+
+  func device(_ device: ICDevice, didEncounterError error: Error?) {
+    cameraMain {
+      guard device === self.entry.camera, !self.ended, let error else { return }
+      let signature = cameraErrorCode(error)
+      let now = ProcessInfo.processInfo.systemUptime
+      if let previous = self.lastDeviceError, previous.signature == signature, now - previous.uptime < 5 { return }
+      self.lastDeviceError = (signature, now)
+      let report = cameraOperationError(error, fallback: "deviceError", operation: "ImageCaptureCore 异步设备错误")
+      self.owner?.emit("log", ["session": self.token, "message": report.message ?? signature])
     }
   }
 
   func didRemove(_ device: ICDevice) {
-    cameraMain { if device === self.entry.camera, !self.ended { self.owner?.remove(device) } }
+    cameraMain { if device === self.entry.camera, !self.retired { self.owner?.remove(device) } }
   }
 
   func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {

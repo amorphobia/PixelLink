@@ -37,13 +37,17 @@ void main() {
       final messenger = tester.binding.defaultBinaryMessenger;
       final methods = <String>[];
       final old = Completer<List<Object>>();
+      var preview = Completer<Object?>();
+      final previewIds = <String>[];
       var holdNext = false;
+      int? monitor;
       var filename = 'FIRST.CR2';
       messenger.setMockMethodCallHandler(events, (call) async => null);
       messenger.setMockMethodCallHandler(calls, (call) async {
         methods.add(call.method);
         switch (call.method) {
           case 'discover':
+            monitor = (call.arguments as Map)['monitor'] as int;
             return [];
           case 'connect':
           case 'disconnect':
@@ -54,9 +58,20 @@ void main() {
               holdNext = false;
               return old.future;
             }
-            return [image(filename)];
+            return [
+              image(filename),
+              {
+                ...image('LANDSCAPE.JPG'),
+                'id': 'object-2',
+                'format': 'jpeg',
+                'capturedAt': '2025-06-15T09:00:00',
+              },
+            ];
           case 'preview':
-            throw PlatformException(code: 'previewUnavailable');
+            previewIds.add((call.arguments as Map)['photoId'] as String);
+            return preview.future;
+          case 'cancelPreviews':
+            return null;
           default:
             fail('Unexpected USB operation ${call.method}');
         }
@@ -68,7 +83,11 @@ void main() {
       Future<void> plugEvent(String type) async {
         tester.binding.channelBuffers.push(
           events.name,
-          events.codec.encodeSuccessEnvelope({'type': type, 'device': device}),
+          events.codec.encodeSuccessEnvelope({
+            'type': type,
+            'device': device,
+            'monitor': monitor,
+          }),
           (_) {},
         );
         await tester.pumpAndSettle();
@@ -84,6 +103,8 @@ void main() {
       expect(find.textContaining('04A9:3218'), findsOneWidget);
       await tester.tap(find.text('USB test camera'));
       await tester.pumpAndSettle();
+      expect(find.text('最近的存储卡文件'), findsOneWidget);
+      expect(previewIds, isEmpty);
       expect(
         tester
             .widget<FilledButton>(find.widgetWithText(FilledButton, '遥控快门'))
@@ -99,6 +120,17 @@ void main() {
       expect(find.text('FIRST.CR2'), findsOneWidget);
       expect(find.textContaining('时间未知'), findsOneWidget);
       expect(find.text('导入所选'), findsNothing);
+      expect(find.textContaining('拍摄 2025-06-15'), findsOneWidget);
+      expect(previewIds, isEmpty);
+      await tester.tap(find.text('LANDSCAPE.JPG'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(previewIds, ['object-2']);
+      await tester.pageBack();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(methods.where((m) => m == 'cancelPreviews'), hasLength(1));
+      preview.complete(null);
+      await tester.pumpAndSettle();
 
       holdNext = true;
       await tester.tap(find.text('重新读取目录'));
@@ -114,6 +146,22 @@ void main() {
       expect(find.text('SECOND.CR2'), findsOneWidget);
       await tester.tap(find.text('相机'));
       await tester.pumpAndSettle();
+      expect(previewIds, ['object-2']);
+      preview = Completer<Object?>();
+      await tester.tap(find.text('查看这张照片的预览'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(previewIds, ['object-2', 'object-1']);
+      sendLifecycle(tester, AppLifecycleState.inactive);
+      await tester.pump();
+      sendLifecycle(tester, AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(methods.where((m) => m == 'cancelPreviews'), hasLength(2));
+      expect(find.text('查看相机预览'), findsOneWidget);
+      expect(previewIds, ['object-2', 'object-1']);
+      preview.complete(null);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
       await tester.tap(find.text('模拟相机'));
       await tester.pumpAndSettle();
       expect(
@@ -124,6 +172,85 @@ void main() {
       );
       expect(find.text('模拟机身快门'), findsOneWidget);
       expect(methods, contains('dispose'));
+    },
+  );
+
+  testWidgets(
+    'USB release requires native confirmation and a fresh device selection',
+    (tester) async {
+      const calls = MethodChannel('pixellink/ios_camera');
+      const events = MethodChannel('pixellink/ios_camera/events');
+      const device = {'id': 'test-camera', 'model': 'Catalog camera'};
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final methods = <String>[];
+      final closing = Completer<Object?>();
+      var firstClose = true;
+      messenger.setMockMethodCallHandler(events, (call) async => null);
+      messenger.setMockMethodCallHandler(calls, (call) async {
+        methods.add(call.method);
+        switch (call.method) {
+          case 'discover':
+            return [device];
+          case 'connect':
+          case 'dispose':
+            return null;
+          case 'listPhotos':
+            return [];
+          case 'disconnect':
+            if (firstClose) {
+              firstClose = false;
+              return closing.future;
+            }
+            return {'outcome': 'closed', 'monitoringStopped': true};
+          case 'stopMonitoring':
+            return {'outcome': 'stopped', 'monitoringStopped': true};
+          default:
+            fail('Unexpected USB operation ${call.method}');
+        }
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(calls, null);
+        messenger.setMockMethodCallHandler(events, null);
+      });
+      await tester.pumpWidget(PixelLinkApp(createUsb: IosCameraBackend.new));
+      await tester.tap(find.text('检测 USB 相机'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Catalog camera'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('释放机身以拍摄'));
+      await tester.pump();
+      expect(find.text('正在关闭读卡会话并停止 USB 检测'), findsOneWidget);
+      expect(find.textContaining('系统已确认关闭'), findsNothing);
+      closing.completeError(
+        PlatformException(code: 'closeTimeout', message: '读卡会话仍待确认'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('系统已确认关闭'), findsNothing);
+      await tester.tap(find.text('重试释放机身'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('系统已确认关闭'), findsOneWidget);
+      expect(find.text('Catalog camera'), findsNothing);
+      await tester.tap(find.text('重新检测 USB 相机'));
+      await tester.pumpAndSettle();
+      expect(find.text('Catalog camera'), findsOneWidget);
+      expect(methods.where((m) => m == 'connect'), hasLength(1));
+      await tester.tap(find.text('停止 USB 检测'));
+      await tester.pumpAndSettle();
+      expect(find.text('USB 设备检测已停止。'), findsOneWidget);
+      expect(find.textContaining('系统已确认关闭'), findsNothing);
+      expect(methods.where((m) => m == 'stopMonitoring'), hasLength(1));
+      await tester.tap(find.text('重新检测 USB 相机'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Catalog camera'));
+      await tester.pumpAndSettle();
+      firstClose = true;
+      await tester.tap(find.text('释放机身以拍摄'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('已拔插，重新检测'));
+      await tester.pumpAndSettle();
+      expect(find.text('Catalog camera'), findsOneWidget);
+      expect(find.textContaining('系统已确认关闭'), findsNothing);
+      expect(methods.where((m) => m == 'connect'), hasLength(2));
     },
   );
 

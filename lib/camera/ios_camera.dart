@@ -11,6 +11,8 @@ enum IosCameraPhase {
   connecting,
   reading,
   ready,
+  releasing,
+  releaseFailed,
   denied,
   error,
 }
@@ -26,7 +28,10 @@ class IosCameraBackend implements CameraBackend {
 
   static const _methods = MethodChannel('pixellink/ios_camera');
   static const _changes = EventChannel('pixellink/ios_camera/events');
-  static int _nextSession = 0;
+  // Monotonic within the isolate; a hot restart must not reuse receipts that
+  // the still-attached native plugin has already issued for earlier runs.
+  static int _nextId = DateTime.now().microsecondsSinceEpoch;
+  final int _subscriber = ++_nextId;
   final Duration timeout;
   final Duration connectTimeout;
   final Duration authorizationTimeout;
@@ -34,9 +39,13 @@ class IosCameraBackend implements CameraBackend {
   final _known = <String, CameraDevice>{};
   StreamSubscription<dynamic>? _listener;
   Future<List<CameraDevice>>? _discovering;
+  Completer<Never>? _discoveryCancelled;
   Map<String, CameraDevice?>? _discoveryChanges;
   _CameraSession? _session;
   Future<void>? _opening;
+  Future<void>? _releaseFuture;
+  int? _monitor;
+  int _previewRevision = 0;
   Future<List<CameraPhoto>>? _catalog;
   int _revision = 0;
   String? _lastSelection;
@@ -45,6 +54,9 @@ class IosCameraBackend implements CameraBackend {
   IosCameraPhase _phase = IosCameraPhase.idle;
 
   IosCameraPhase get phase => _phase;
+  bool get _manualRelease =>
+      _phase == IosCameraPhase.releasing ||
+      _phase == IosCameraPhase.releaseFailed;
   List<CameraDevice> get devices => List.unmodifiable(_known.values);
   CameraDevice? get pendingDevice => connected ? null : _session?.device;
   @override
@@ -93,22 +105,34 @@ class IosCameraBackend implements CameraBackend {
   @override
   Future<List<CameraDevice>> discover() {
     if (_disposed) return Future.error(_gone);
-    return _discovering ??= _discover().whenComplete(() => _discovering = null);
+    if (_manualRelease || _releaseFuture != null) {
+      return Future.error(_busyReleasing);
+    }
+    final monitor = _monitor ??= ++_nextId;
+    return _discovering ??= _discover(monitor).whenComplete(() {
+      if (_monitor == monitor) _discovering = null;
+    });
   }
 
-  Future<List<CameraDevice>> _discover() async {
-    _listener ??= _changes.receiveBroadcastStream().listen(
-      _onNativeEvent,
-      onError: (Object error) {
-        _emit(CameraEventKind.error, 'USB 事件通道错误 · $error');
-      },
-    );
+  Future<List<CameraDevice>> _discover(int monitor) async {
+    _listener ??= _changes
+        .receiveBroadcastStream({'subscriber': _subscriber})
+        .listen(
+          _onNativeEvent,
+          onError: (Object error) {
+            _emit(CameraEventKind.error, 'USB 事件通道错误 · $error');
+          },
+        );
     final changes = _discoveryChanges = {};
+    final cancelled = _discoveryCancelled = Completer<Never>();
     if (_session == null) _phase = IosCameraPhase.authorizing;
     _emit(CameraEventKind.diagnostic, '检查相机内容访问权限并搜索 USB 设备');
     try {
-      final result = await _call('discover', null, authorizationTimeout);
-      if (_disposed) throw _gone;
+      final result = await Future.any([
+        _call('discover', {'monitor': monitor}, authorizationTimeout),
+        cancelled.future,
+      ]);
+      if (_disposed || _monitor != monitor || _manualRelease) throw _gone;
       if (result is! List) throw _invalid('设备列表');
       final snapshot = <String, CameraDevice>{};
       for (final raw in result) {
@@ -132,6 +156,7 @@ class IosCameraBackend implements CameraBackend {
       _tryReconnect();
       return devices;
     } catch (error) {
+      if (_disposed || _monitor != monitor || _manualRelease) throw _gone;
       if (!_disposed && _session == null) {
         _phase = error is CameraException && error.code == 'permissionDenied'
             ? IosCameraPhase.denied
@@ -140,7 +165,8 @@ class IosCameraBackend implements CameraBackend {
       _emit(CameraEventKind.error, 'USB 发现失败 · $error');
       rethrow;
     } finally {
-      _discoveryChanges = null;
+      if (identical(_discoveryChanges, changes)) _discoveryChanges = null;
+      if (identical(_discoveryCancelled, cancelled)) _discoveryCancelled = null;
     }
   }
 
@@ -161,6 +187,9 @@ class IosCameraBackend implements CameraBackend {
   @override
   Future<void> connect(CameraDevice device) {
     if (_disposed) return Future.error(_gone);
+    if (_manualRelease || _releaseFuture != null) {
+      return Future.error(_busyReleasing);
+    }
     final target = _known[device.id];
     if (target == null) {
       return Future.error(const CameraException('disconnected', '设备已移除，请重新发现'));
@@ -172,7 +201,7 @@ class IosCameraBackend implements CameraBackend {
     }
     _reconnectId = null;
     _lastSelection = target.reconnectable ? target.id : null;
-    final session = _session = _CameraSession(++_nextSession, target);
+    final session = _session = _CameraSession(++_nextId, target);
     _phase = IosCameraPhase.connecting;
     _emit(CameraEventKind.diagnostic, '正在打开 ${target.model} 的 USB 会话');
     return _opening = _open(session);
@@ -186,20 +215,28 @@ class IosCameraBackend implements CameraBackend {
           'deviceId': session.device.id,
         }, connectTimeout),
       );
-      if (!identical(_session, session)) throw _gone;
+      if (!identical(_session, session) || _manualRelease) throw _gone;
       _phase = IosCameraPhase.ready;
       _emit(CameraEventKind.connected, '已连接 ${session.device.model}');
       _emit(CameraEventKind.catalogChanged, '存储卡目录已就绪');
     } catch (error) {
-      if (identical(_session, session)) {
-        _dropSession(IosCameraPhase.error, '相机会话打开失败');
-        if (error is CameraException && error.code == 'permissionDenied') {
-          _phase = IosCameraPhase.denied;
-        }
+      if (identical(_session, session) && !_manualRelease) {
         _emit(CameraEventKind.error, '打开 USB 会话失败 · $error');
-        // The OS might complete an open after our timeout. Close that exact
-        // generation without touching a newer session.
-        unawaited(_closeNative(session.number));
+        if (error is CameraException && error.code == 'timeout') {
+          // An open may still complete on iOS after the Dart timeout.
+          try {
+            await disconnect();
+          } on CameraException {
+            // disconnect reports its own error and retains the token for retry.
+          }
+        } else {
+          _dropSession(
+            error is CameraException && error.code == 'permissionDenied'
+                ? IosCameraPhase.denied
+                : IosCameraPhase.error,
+            '相机会话打开失败',
+          );
+        }
       }
       rethrow;
     } finally {
@@ -221,22 +258,135 @@ class IosCameraBackend implements CameraBackend {
     if (old != null) _emit(CameraEventKind.disconnected, reason);
   }
 
-  Future<void> _closeNative(int number) async {
+  static const _busyReleasing = CameraException('busy', '请先完成释放或停止 USB 检测');
+  static const _notOpen = CameraException('notOpen', '读卡会话未打开');
+
+  @override
+  Future<void> disconnect() {
+    final session = _session;
+    if (session == null || _disposed) return Future.error(_notOpen);
+    return _releaseFuture ??= _release(session)
+        .whenComplete(() => _releaseFuture = null);
+  }
+
+  /// Stops an idle browser or cancels a pending authorization/discovery.
+  /// A stopped discovery session provides no evidence about a shutter lock.
+  Future<void> stopMonitoring() {
+    if (_session != null) return Future.error(_busyReleasing);
+    if (_monitor == null) return Future.value();
+    return _releaseFuture ??= _release(null)
+        .whenComplete(() => _releaseFuture = null);
+  }
+
+  /// Explicit recovery after the user physically unplugs and reconnects.
+  /// Preserve the failed release in diagnostics, then start a new monitor.
+  Future<void> restartMonitoringAfterReplug() async {
+    if (_disposed ||
+        _phase != IosCameraPhase.releaseFailed ||
+        _releaseFuture != null) {
+      throw _busyReleasing;
+    }
+    _finishMonitoring();
+    const reason = '用户选择拔插后重新检测，上次 USB 释放仍未确认';
+    if (_session != null) {
+      _dropSession(IosCameraPhase.idle, reason);
+    } else {
+      _emit(CameraEventKind.diagnostic, reason);
+    }
+    await startMonitoring();
+  }
+
+  Future<void> _release(_CameraSession? session) async {
+    final monitor = _monitor;
+    _reconnectId = null;
+    _lastSelection = null;
+    _phase = IosCameraPhase.releasing;
+    _cancelDiscovery();
+    _known.clear();
+    session?.invalidate(_gone);
+    _emit(
+      CameraEventKind.diagnostic,
+      session == null ? '正在停止 USB 检测' : '等待 iOS 确认关闭读卡会话并停止 USB 检测',
+    );
     try {
-      await _call('disconnect', {'session': number});
+      final result = session == null
+          ? await _call('stopMonitoring', {'monitor': monitor})
+          : await session.guard(
+              _call('disconnect', {
+                'session': session.number,
+                'monitor': monitor,
+              }),
+            );
+      if (_disposed || _monitor != monitor || !identical(_session, session)) {
+        throw _gone;
+      }
+      if (result is! Map) throw _invalid('USB 释放回执');
+      final outcome = result['outcome'];
+      if (outcome == 'stale') {
+        throw const CameraException('stale', 'iOS 未确认原 USB 会话或检测已释放');
+      }
+      if (result['monitoringStopped'] != true) {
+        // A session may close just before the user presses release. Its
+        // cached receipt can confirm the session but leave its browser active.
+        if (session == null ||
+            !const {'closed', 'notOpen', 'removed'}.contains(outcome)) {
+          throw const CameraException('unconfirmed', 'iOS 未确认停止本轮 USB 检测');
+        }
+        final stopped = await _call('stopMonitoring', {'monitor': monitor});
+        if (stopped is! Map ||
+            stopped['outcome'] != 'stopped' ||
+            stopped['monitoringStopped'] != true) {
+          throw const CameraException('unconfirmed', 'iOS 未确认停止本轮 USB 检测');
+        }
+        if (_disposed || _monitor != monitor || !identical(_session, session)) {
+          throw _gone;
+        }
+      }
+      if (session == null && outcome == 'stopped') {
+        _finishMonitoring();
+        _emit(CameraEventKind.diagnostic, '已停止 USB 检测');
+      } else if (session != null && outcome == 'closed') {
+        _finishMonitoring();
+        _dropSession(IosCameraPhase.idle, 'iOS 已确认关闭读卡会话，已停止 USB 检测');
+      } else if (session != null &&
+          (outcome == 'notOpen' || outcome == 'removed')) {
+        _finishMonitoring();
+        final error = outcome == 'notOpen' ? _notOpen : _gone;
+        _dropSession(IosCameraPhase.idle, error.message, error: error);
+        throw error;
+      } else {
+        throw const CameraException('unconfirmed', 'iOS 未确认本次 USB 释放结果');
+      }
     } catch (error) {
-      _emit(CameraEventKind.error, '关闭 USB 会话失败 · $error');
+      if (!_disposed && identical(_session, session) && _monitor == monitor) {
+        _phase = IosCameraPhase.releaseFailed;
+        _emit(CameraEventKind.error, 'USB 释放未确认 · $error');
+      }
+      rethrow;
     }
   }
 
-  @override
-  Future<void> disconnect() async {
-    _reconnectId = null;
-    _lastSelection = null;
-    final old = _session;
-    if (old == null) return;
-    _dropSession(IosCameraPhase.waiting, '已手动断开 USB 相机');
-    await _closeNative(old.number);
+  void _finishMonitoring() {
+    _monitor = null;
+    _known.clear();
+    _discovering = null;
+    _discoveryChanges = null;
+    _phase = IosCameraPhase.idle;
+  }
+
+  void _cancelDiscovery() {
+    final cancelled = _discoveryCancelled;
+    if (cancelled != null && !cancelled.isCompleted) {
+      cancelled.completeError(_gone);
+    }
+  }
+
+  Future<void> cancelPreviews() async {
+    final session = _session;
+    if (session == null || !connected) return;
+    _previewRevision++;
+    session.cancelPreviews();
+    await _call('cancelPreviews', {'session': session.number});
   }
 
   void _onNativeEvent(dynamic raw) {
@@ -244,9 +394,15 @@ class IosCameraBackend implements CameraBackend {
     try {
       if (raw is! Map) throw _invalid('事件');
       final type = raw['type'];
+      if (_monitor == null ||
+          (raw['monitor'] != null && raw['monitor'] != _monitor)) {
+        return;
+      }
+      if (raw['session'] == null && raw['monitor'] != _monitor) return;
       if (type == 'deviceAdded' || type == 'deviceRemoved') {
         final item = _parseDevice(raw['device']);
         if (type == 'deviceAdded') {
+          if (_manualRelease) return;
           _known[item.id] = item;
           _discoveryChanges?[item.id] = item;
           _emit(CameraEventKind.diagnostic, '检测到 USB 相机 · ${item.model}');
@@ -304,6 +460,9 @@ class IosCameraBackend implements CameraBackend {
             _discoveryChanges?[session.device.id] = null;
             _removed();
           } else {
+            // The method response couples close confirmation with stopping
+            // the browser. A session event alone cannot establish both.
+            if (_manualRelease) return;
             final failed = raw['reason'] == 'error';
             final message = raw['message'] is String
                 ? raw['message'] as String
@@ -330,7 +489,13 @@ class IosCameraBackend implements CameraBackend {
 
   void _removed() {
     final lost = _session!.device;
-    _reconnectId = lost.reconnectable ? lost.id : null;
+    if (_manualRelease) {
+      // The release method will also report whether this monitor was stopped.
+      // Do not arm automatic reconnect or finish the operation from this event.
+      _emit(CameraEventKind.diagnostic, '释放过程中 USB 相机已拔出 · ${lost.model}');
+      return;
+    }
+    _reconnectId = _lastSelection == lost.id ? lost.id : null;
     _dropSession(IosCameraPhase.waiting, 'USB 相机已拔出 · ${lost.model}');
   }
 
@@ -349,7 +514,7 @@ class IosCameraBackend implements CameraBackend {
       final raw = await session.guard(
         _call('listPhotos', {'session': session.number}),
       );
-      if (!identical(_session, session)) throw _gone;
+      if (!identical(_session, session) || !connected) throw _gone;
       if (before != _revision) continue;
       if (raw is! List || raw.length > 100000) throw _invalid('照片目录');
       final photos = <CameraPhoto>[];
@@ -370,14 +535,19 @@ class IosCameraBackend implements CameraBackend {
     if (session == null || !connected) throw _gone;
     final prefix = '${session.number}:';
     if (!photo.id.startsWith(prefix)) throw _gone;
+    final revision = _previewRevision;
     final raw = await session.guard(
       _call('preview', {
         'session': session.number,
         'photoId': photo.id.substring(prefix.length),
         'thumbnail': thumbnail,
       }),
+      preview: true,
     );
-    if (!identical(_session, session)) throw _gone;
+    if (!identical(_session, session) || !connected) throw _gone;
+    if (_previewRevision != revision) {
+      throw const CameraException('cancelled', '照片预览已取消');
+    }
     if (raw is! Uint8List ||
         raw.length < 4 ||
         raw.length > 8 * 1024 * 1024 ||
@@ -401,10 +571,11 @@ class IosCameraBackend implements CameraBackend {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _cancelDiscovery();
     _reconnectId = null;
     _dropSession(IosCameraPhase.idle, 'USB 后端已关闭');
     try {
-      if (_listener != null) await _call('dispose');
+      if (_monitor != null) await _call('dispose', {'monitor': _monitor});
     } on CameraException {
       // The engine may already have detached its platform channel.
     } finally {
@@ -421,20 +592,31 @@ class _CameraSession {
   final int number;
   final CameraDevice device;
   final _waiters = <Completer<Never>>{};
+  final _previews = <Completer<Never>>{};
 
-  Future<T> guard<T>(Future<T> work) async {
+  Future<T> guard<T>(Future<T> work, {bool preview = false}) async {
     final cancel = Completer<Never>();
     _waiters.add(cancel);
+    if (preview) _previews.add(cancel);
     try {
       return await Future.any([work, cancel.future]);
     } finally {
       _waiters.remove(cancel);
+      _previews.remove(cancel);
+    }
+  }
+
+  void cancelPreviews() {
+    for (final waiter in _previews) {
+      if (!waiter.isCompleted) {
+        waiter.completeError(const CameraException('cancelled', '照片预览已取消'));
+      }
     }
   }
 
   void invalidate(CameraException error) {
     for (final waiter in _waiters) {
-      waiter.completeError(error);
+      if (!waiter.isCompleted) waiter.completeError(error);
     }
     _waiters.clear();
   }

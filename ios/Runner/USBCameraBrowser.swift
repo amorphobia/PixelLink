@@ -17,6 +17,17 @@ func cameraErrorCode(_ error: Error) -> String {
   return "\(ns.domain.prefix(100)) (\(ns.code))"
 }
 
+/// Classify only errors the OS actually reports. A camera's LCD can still
+/// display "busy" when ImageCaptureCore has returned no such error.
+func cameraOperationError(_ error: Error, fallback: String, operation: String) -> FlutterError {
+  let ns = error as NSError
+  if (ns.domain == ICErrorDomain && ns.code == ICReturn.Code.deviceIsBusyEnumerating.rawValue) ||
+       (ns.domain == NSPOSIXErrorDomain && ns.code == Int(EBUSY)) {
+    return cameraError("busy", "\(operation) · 系统报告设备忙 · \(cameraErrorCode(error))")
+  }
+  return cameraError(fallback, "\(operation) · \(cameraErrorCode(error))")
+}
+
 struct USBDeviceEntry {
   let camera: ICCameraDevice
   let id: String
@@ -34,6 +45,10 @@ struct USBDeviceEntry {
 
 final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICDeviceBrowserDelegate {
   private var browser: ICDeviceBrowser?
+  private var monitor: Int?
+  private var lastMonitor = 0
+  private var lastStoppedMonitor: Int?
+  private var subscriber: Int?
   private var devices: [ObjectIdentifier: USBDeviceEntry] = [:]
   private var ambiguous = Set<String>()
   private var discoveries: [FlutterResult] = []
@@ -41,6 +56,8 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
   private var session: USBCameraSession?
   // Until an outstanding open/close completes, do not reopen that same SDK object.
   private var closing: [ObjectIdentifier: USBCameraSession] = [:]
+  private var receipts: [(token: Int, monitor: Int?, value: [String: Any])] = []
+  private var latestSessionInMonitor: Int?
 
   static func register(with registrar: FlutterPluginRegistrar) {
     let plugin = USBCameraBrowser()
@@ -52,11 +69,15 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
   }
 
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    if sink == nil, browser == nil { lastMonitor = 0 }
+    subscriber = (arguments as? [String: Any])?["subscriber"] as? Int
     sink = events
     return nil
   }
 
   func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    if let old = (arguments as? [String: Any])?["subscriber"] as? Int, old != subscriber { return nil }
+    subscriber = nil
     sink = nil
     shutdown()
     return nil
@@ -70,11 +91,32 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any] ?? [:]
     let token = args["session"] as? Int
+    let requestedMonitor = args["monitor"] as? Int
     switch call.method {
     case "discover":
+      if let next = requestedMonitor, next != monitor {
+        guard next > lastMonitor, session == nil else {
+          result(cameraError("stale", "USB 发现请求已过期")); return
+        }
+        stopBrowser()
+        monitor = next
+        lastMonitor = next
+      }
       discover(result)
+    case "stopMonitoring":
+      if let requestedMonitor, monitor == nil, lastStoppedMonitor == requestedMonitor {
+        result(["outcome": "stopped", "monitoringStopped": true]); return
+      }
+      guard requestedMonitor == nil || requestedMonitor == monitor else {
+        result(["outcome": "stale", "monitoringStopped": false]); return
+      }
+      guard session == nil else {
+        result(cameraError("busy", "USB 会话尚未释放")); return
+      }
+      stopBrowser()
+      result(["outcome": "stopped", "monitoringStopped": true])
     case "dispose":
-      shutdown()
+      if requestedMonitor == nil || requestedMonitor == monitor { shutdown() }
       result(nil)
     case "connect":
       guard let id = args["deviceId"] as? String, let token, token > 0 else {
@@ -86,16 +128,32 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
       guard browser?.contentsAuthorizationStatus == .authorized else {
         result(cameraError("permissionDenied", "未获得外接相机内容访问权限")); return
       }
-      guard session == nil, closing[ObjectIdentifier(entry.camera)] == nil else {
+      guard session == nil, !closing.values.contains(where: {
+        $0.entry.camera === entry.camera || ($0.entry.reconnectable && entry.id == $0.entry.id)
+      }) else {
         result(cameraError("busy", "相机会话正在使用或关闭中")); return
       }
-      let next = USBCameraSession(owner: self, entry: entry, token: token, result: result)
+      let next = USBCameraSession(owner: self, entry: entry, token: token, scanner: browser,
+                                  monitor: monitor, result: result)
       session = next
+      latestSessionInMonitor = token
       next.start()
     case "disconnect":
-      if let active = session, active.token == token {
-        end(active, reason: "manual", error: cameraError("disconnected", "已手动断开 USB 相机"), close: true)
+      guard let token else { result(cameraError("invalidArguments", "缺少 USB 会话标识")); return }
+      if let active = session, active.token == token, requestedMonitor == nil || active.monitor == requestedMonitor {
+        active.waitForRelease(result)
+        end(active, reason: "manual", error: cameraError("disconnected", "用户请求释放 USB 相机"), close: true)
+      } else if let prior = closing.values.first(where: { $0.token == token && (requestedMonitor == nil || requestedMonitor == $0.monitor) }) {
+        prior.waitForRelease(result)
+      } else if let receipt = receipts.last(where: { $0.token == token && (requestedMonitor == nil || $0.monitor == requestedMonitor) }) {
+        // If removal preceded release, Dart may still need to call
+        // stopMonitoring with the original monitor. Replaying here is passive.
+        result(receipt.value)
+      } else {
+        result(["outcome": "stale", "monitoringStopped": false])
       }
+    case "cancelPreviews":
+      if let active = session, active.token == token { active.cancelPreviews() }
       result(nil)
     case "listPhotos", "preview":
       guard let active = session, active.token == token, active.isReady else {
@@ -116,6 +174,7 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
   func emit(_ type: String, _ fields: [String: Any] = [:]) {
     var event = fields
     event["type"] = type
+    if event["session"] == nil, event["monitor"] == nil, let monitor { event["monitor"] = monitor }
     sink?(event)
   }
 
@@ -153,7 +212,10 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
   private func beginBrowsing(_ scanner: ICDeviceBrowser) {
     if !scanner.isBrowsing {
       scanner.start()
-      emit("log", ["message": "ImageCaptureCore 已启动 USB 只读发现"])
+      let info = Bundle.main.infoDictionary
+      let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+      let build = info?["CFBundleVersion"] as? String ?? "?"
+      emit("log", ["message": "ImageCaptureCore 已启动 USB 只读发现 · PixelLink \(version) (\(build))"])
     }
     for device in scanner.devices ?? [] { add(device) }
   }
@@ -162,9 +224,19 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
     if let active = session {
       end(active, reason: "manual", error: cameraError("disconnected", "USB 工作区已关闭"), close: true)
     }
-    browser?.delegate = nil
-    browser?.stop()
+    stopBrowser()
+  }
+
+  private func stopBrowser() {
+    if let scanner = browser {
+      scanner.delegate = nil
+      scanner.stop()
+      emit("log", ["message": "ICDeviceBrowser.stop 已返回 · 已停止 USB 设备发现"])
+    }
+    if let monitor { lastStoppedMonitor = monitor }
+    latestSessionInMonitor = nil
     browser = nil
+    monitor = nil
     devices.removeAll()
     let pending = discoveries
     discoveries.removeAll()
@@ -183,6 +255,12 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
     let key = ObjectIdentifier(camera)
     guard devices[key] == nil else { return }
     let stable = stableID(camera)
+    // A stopped browser may miss the physical removal. Once a fresh browser
+    // presents a new SDK object, never retain a timed-out former delegate as
+    // a permanent lock on the same stable ID. Do not claim the old close succeeded.
+    for old in Array(closing.values) where old.entry.id == stable {
+      old.reconcileRediscovery(camera, scanner: browser)
+    }
     if let stable, let duplicate = devices.values.first(where: { $0.id == stable }) {
       ambiguous.insert(stable)
       if let active = session, active.entry.camera === duplicate.camera {
@@ -205,26 +283,58 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
 
   func remove(_ device: ICDevice) {
     let key = ObjectIdentifier(device)
+    if let old = closing[key] { old.removed() }
     guard let entry = devices.removeValue(forKey: key) else { return }
     if let active = session, active.entry.camera === device {
       end(active, reason: "removed", error: cameraError("disconnected", "USB 相机已拔出"), close: false)
     }
-    if let old = closing.removeValue(forKey: key) { old.abandon() }
     emit("deviceRemoved", ["device": entry.info])
   }
 
   func end(_ active: USBCameraSession, reason: String, error: FlutterError, close: Bool) {
     guard session === active else { return }
     session = nil
-    emit("disconnected", ["session": active.token, "reason": reason, "code": error.code, "device": active.entry.info,
-                          "message": error.message ?? "相机会话已结束"])
+    if reason != "manual" {
+      emit("disconnected", ["session": active.token, "reason": reason, "code": error.code, "device": active.entry.info,
+                            "message": error.message ?? "相机会话已结束"])
+    }
     if close { closing[ObjectIdentifier(active.entry.camera)] = active }
-    active.invalidate(error, close: close)
+    active.invalidate(error, close: close, reason: reason)
   }
 
-  func retired(_ active: USBCameraSession) {
-    let key = ObjectIdentifier(active.entry.camera)
-    if closing[key] === active { closing.removeValue(forKey: key) }
+  /// Returns the receipt only after stopping the exact discovery instance that
+  /// owned this session. Older callbacks cannot stop a newly selected backend.
+  func releaseResult(_ active: USBCameraSession, outcome: String?, error: FlutterError?, note: String) -> Any {
+    releaseLog(active, note)
+    var stopped = active.scanner == nil || browser !== active.scanner
+    if active.manualRelease { stopped = stopOwnedBrowser(active.scanner, monitor: active.monitor, token: active.token) }
+    if let outcome {
+      let key = ObjectIdentifier(active.entry.camera)
+      if closing[key] === active { closing.removeValue(forKey: key) }
+      let receipt: [String: Any] = ["outcome": outcome, "monitoringStopped": stopped]
+      receipts.append((active.token, active.monitor, receipt))
+      if receipts.count > 32 { receipts.removeFirst() }
+      if active.manualRelease, outcome != "stale" {
+        let reason = outcome == "removed" ? "removed" : "manual"
+        emit("disconnected", ["session": active.token, "device": active.entry.info, "reason": reason,
+                              "message": note, "code": "disconnected"])
+      }
+      return receipt
+    }
+    return error ?? cameraError("closeFailed", note)
+  }
+
+  private func stopOwnedBrowser(_ original: ICDeviceBrowser?, monitor origin: Int?, token: Int) -> Bool {
+    guard let original, browser === original, monitor == origin else { return true }
+    guard session == nil, latestSessionInMonitor == token else { return false }
+    stopBrowser()
+    return true
+  }
+
+  func releaseLog(_ active: USBCameraSession, _ note: String) {
+    var fields: [String: Any] = ["message": "USB 会话 #\(active.token) · \(note)"]
+    if let original = active.monitor { fields["monitor"] = original } else { fields["session"] = active.token }
+    emit("log", fields)
   }
 
   func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {

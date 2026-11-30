@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
@@ -27,12 +28,14 @@ class PhotoImage extends StatefulWidget {
     required this.photo,
     this.thumbnail = false,
     this.fit = BoxFit.contain,
+    this.loadPreview,
   });
 
   final CameraBackend camera;
   final CameraPhoto photo;
   final bool thumbnail;
   final BoxFit fit;
+  final Future<Uint8List> Function()? loadPreview;
 
   @override
   State<PhotoImage> createState() => _PhotoImageState();
@@ -58,7 +61,9 @@ class _PhotoImageState extends State<PhotoImage> {
   }
 
   void _load() {
-    _bytes = widget.camera.preview(widget.photo, thumbnail: widget.thumbnail);
+    _bytes =
+        widget.loadPreview?.call() ??
+        widget.camera.preview(widget.photo, thumbnail: widget.thumbnail);
   }
 
   @override
@@ -67,6 +72,9 @@ class _PhotoImageState extends State<PhotoImage> {
       future: _bytes,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
+          final error = snapshot.error;
+          final cancelled =
+              error is CameraException && error.code == 'cancelled';
           return Center(
             child: widget.thumbnail
                 ? IconButton.filledTonal(
@@ -77,7 +85,7 @@ class _PhotoImageState extends State<PhotoImage> {
                 : FilledButton.tonalIcon(
                     icon: const Icon(Icons.refresh),
                     onPressed: () => setState(_load),
-                    label: const Text('预览不可用，重试'),
+                    label: Text(cancelled ? '查看相机预览' : '预览不可用，重试'),
                   ),
           );
         }
@@ -103,47 +111,61 @@ class _PhotoImageState extends State<PhotoImage> {
 void openPhoto(BuildContext context, Workspace workspace, CameraPhoto photo) {
   final camera = workspace.camera;
   final generation = workspace.sessionGeneration;
+  final owner = Object();
   Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (context) => Scaffold(
-        backgroundColor: const Color(0xff111715),
-        appBar: AppBar(
-          backgroundColor: const Color(0xff17201d),
-          foregroundColor: Colors.white,
-          title: Text(photo.name),
-        ),
-        body: SafeArea(
-          child: ListenableBuilder(
-            listenable: workspace,
-            builder: (context, _) {
-              if (!camera.connected ||
-                  generation != workspace.sessionGeneration ||
-                  !workspace.photos.any((p) => p.id == photo.id)) {
-                return const Center(
-                  child: Text(
-                    '此照片已离开当前相机会话。',
-                    style: TextStyle(color: Colors.white),
-                  ),
-                );
-              }
-              return Column(
-                children: [
-                  Expanded(
-                    child: InteractiveViewer(
-                      maxScale: 8,
-                      child: PhotoImage(camera: camera, photo: photo),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(16),
+      builder: (context) => PopScope<void>(
+        onPopInvokedWithResult: (popped, _) {
+          if (popped && workspace.isUsb) {
+            unawaited(workspace.cancelUsbPreview(owner));
+          }
+        },
+        child: Scaffold(
+          backgroundColor: const Color(0xff111715),
+          appBar: AppBar(
+            backgroundColor: const Color(0xff17201d),
+            foregroundColor: Colors.white,
+            title: Text(photo.name),
+          ),
+          body: SafeArea(
+            child: ListenableBuilder(
+              listenable: workspace,
+              builder: (context, _) {
+                if (!camera.connected ||
+                    generation != workspace.sessionGeneration ||
+                    !workspace.photos.any((p) => p.id == photo.id)) {
+                  return const Center(
                     child: Text(
-                      '${camera.device?.isMock == false ? "相机预览  ·  " : ""}${photo.format.name.toUpperCase()}  ·  ${photoSize(photo)}  ·  ${photoDate(photo)}',
-                      style: const TextStyle(color: Colors.white70),
+                      '此照片已离开当前相机会话。',
+                      style: TextStyle(color: Colors.white),
                     ),
-                  ),
-                ],
-              );
-            },
+                  );
+                }
+                return Column(
+                  children: [
+                    Expanded(
+                      child: InteractiveViewer(
+                        maxScale: 8,
+                        child: PhotoImage(
+                          camera: camera,
+                          photo: photo,
+                          loadPreview: workspace.isUsb
+                              ? () => workspace.readUsbPreview(photo, owner)
+                              : null,
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(
+                        '${camera.device?.isMock == false ? "相机预览  ·  " : ""}${photo.format.name.toUpperCase()}  ·  ${photoSize(photo)}  ·  ${photoDate(photo)}',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),

@@ -119,78 +119,101 @@ class LibraryPage extends StatelessWidget {
             ],
           ),
         ),
-        SliverGrid.builder(
-          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: 275,
-            mainAxisSpacing: 12,
-            crossAxisSpacing: 12,
-            mainAxisExtent: 190,
-          ),
-          itemCount: photos.length,
-          itemBuilder: (context, index) {
-            final photo = photos[index];
-            final checked = workspace.selected.contains(photo.id);
-            return Card.outlined(
-              margin: EdgeInsets.zero,
-              clipBehavior: Clip.antiAlias,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        GestureDetector(
-                          onTap: () => openPhoto(context, workspace, photo),
-                          child: PhotoImage(
-                            key: ValueKey(photo.id),
-                            camera: workspace.camera,
-                            photo: photo,
-                            thumbnail: true,
-                            fit: BoxFit.cover,
-                          ),
-                        ),
-                        if (workspace.canDownload)
-                          Positioned(
-                            top: 6,
-                            left: 6,
-                            child: Material(
-                              color: Theme.of(context).colorScheme.surface,
-                              borderRadius: BorderRadius.circular(8),
-                              child: Checkbox(
-                                value: checked,
-                                semanticLabel: '选择 ${photo.name}',
-                                onChanged: workspace.importing
-                                    ? null
-                                    : (_) => workspace.toggleSelection(photo),
-                              ),
+        if (workspace.isUsb)
+          SliverList.builder(
+            itemCount: photos.length,
+            itemBuilder: (context, index) {
+              final photo = photos[index];
+              return ListTile(
+                key: ValueKey(photo.id),
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.insert_drive_file_outlined),
+                title: Text(photo.name),
+                subtitle: Text(
+                  '${photo.format.name.toUpperCase()} · ${photoSize(photo)}\n${photoDate(photo)}',
+                ),
+                trailing: workspace.canPreview
+                    ? const Icon(Icons.chevron_right)
+                    : null,
+                onTap: workspace.canPreview
+                    ? () => openPhoto(context, workspace, photo)
+                    : null,
+              );
+            },
+          )
+        else
+          SliverGrid.builder(
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 275,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              mainAxisExtent: 190,
+            ),
+            itemCount: photos.length,
+            itemBuilder: (context, index) {
+              final photo = photos[index];
+              final checked = workspace.selected.contains(photo.id);
+              return Card.outlined(
+                margin: EdgeInsets.zero,
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          GestureDetector(
+                            onTap: () => openPhoto(context, workspace, photo),
+                            child: PhotoImage(
+                              key: ValueKey(photo.id),
+                              camera: workspace.camera,
+                              photo: photo,
+                              thumbnail: true,
+                              fit: BoxFit.cover,
                             ),
                           ),
-                      ],
+                          if (workspace.canDownload)
+                            Positioned(
+                              top: 6,
+                              left: 6,
+                              child: Material(
+                                color: Theme.of(context).colorScheme.surface,
+                                borderRadius: BorderRadius.circular(8),
+                                child: Checkbox(
+                                  value: checked,
+                                  semanticLabel: '选择 ${photo.name}',
+                                  onChanged: workspace.importing
+                                      ? null
+                                      : (_) => workspace.toggleSelection(photo),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
-                    child: Text(
-                      photo.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleSmall,
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+                      child: Text(
+                        photo.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
                     ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
-                    child: Text(
-                      '${photo.format.name.toUpperCase()} · ${photoSize(photo)}\n${photoDate(photo)}',
-                      maxLines: 3,
-                      style: Theme.of(context).textTheme.bodySmall,
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
+                      child: Text(
+                        '${photo.format.name.toUpperCase()} · ${photoSize(photo)}\n${photoDate(photo)}',
+                        maxLines: 3,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ),
-                  ),
-                ],
-              ),
-            );
-          },
-        ),
+                  ],
+                ),
+              );
+            },
+          ),
         const SliverToBoxAdapter(child: SizedBox(height: 24)),
       ],
     );

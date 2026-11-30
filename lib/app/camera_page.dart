@@ -25,7 +25,9 @@ class CameraPage extends StatelessWidget {
     final connected = camera.connected;
     final device = camera.device;
     final controls = _CameraControls(workspace: workspace);
-    final preview = _Review(workspace: workspace);
+    final preview = workspace.isUsb
+        ? _UsbRecentFile(workspace: workspace)
+        : _Review(workspace: workspace);
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
@@ -120,6 +122,42 @@ class CameraPage extends StatelessWidget {
   }
 }
 
+class _UsbRecentFile extends StatelessWidget {
+  const _UsbRecentFile({required this.workspace});
+  final Workspace workspace;
+
+  @override
+  Widget build(BuildContext context) {
+    final file = workspace.latest;
+    if (file == null) return const SizedBox.shrink();
+    return Card.outlined(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('最近的存储卡文件', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Text(file.name),
+            Text(
+              '${file.format.name.toUpperCase()} · ${photoSize(file)} · ${photoDate(file)}',
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: workspace.canPreview
+                  ? () => openPhoto(context, workspace, file)
+                  : null,
+              icon: const Icon(Icons.image_outlined),
+              label: const Text('查看这张照片的预览'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _CameraControls extends StatelessWidget {
   const _CameraControls({required this.workspace});
   final Workspace workspace;
@@ -203,11 +241,7 @@ class _Review extends StatelessWidget {
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    live
-                        ? '实时取景'
-                        : workspace.isUsb
-                        ? '相机照片预览'
-                        : '拍后回看',
+                    live ? '实时取景' : '拍后回看',
                     style: const TextStyle(color: Colors.white),
                   ),
                   const Spacer(),

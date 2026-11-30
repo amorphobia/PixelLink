@@ -33,6 +33,9 @@ class Workspace extends ChangeNotifier {
   bool _catalogChangedDuringRead = false;
   bool catalogLoaded = false;
   bool disconnecting = false;
+  String? usbStopNotice;
+  Object? _usbPreviewOwner;
+  bool _foreground = true;
   bool busy = false;
   bool _liveAllowed = true;
   bool _startingLive = false;
@@ -51,6 +54,9 @@ class Workspace extends ChangeNotifier {
   String get sourceLabel => isUsb ? 'iOS USB' : '模拟相机';
   bool get canDownload =>
       camera.device?.capabilities.contains(CameraCapability.download) ?? false;
+  bool get canPreview =>
+      !disconnecting &&
+      camera.device?.capabilities.contains(CameraCapability.preview) == true;
   MockCameraBackend? get simulator =>
       camera is MockCameraBackend ? camera as MockCameraBackend : null;
 
@@ -113,6 +119,7 @@ class Workspace extends ChangeNotifier {
 
   void _clearCatalog() {
     ++_catalogEpoch;
+    _usbPreviewOwner = null;
     catalogLoading = false;
     catalogLoaded = false;
     _catalogChangedDuringRead = false;
@@ -152,6 +159,40 @@ class Workspace extends ChangeNotifier {
     if (isUsb && camera.connected && !_closed) await _readUsbCatalog();
   }
 
+  Future<Uint8List> readUsbPreview(CameraPhoto photo, Object owner) async {
+    if (!_foreground || !canPreview || _closed) {
+      throw const CameraException('unavailable', '当前无法读取相机预览');
+    }
+    _usbPreviewOwner = owner;
+    try {
+      final bytes = await camera.preview(photo);
+      if (!identical(owner, _usbPreviewOwner) || !_foreground) {
+        throw const CameraException('cancelled', '已取消预览');
+      }
+      return bytes;
+    } finally {
+      if (identical(owner, _usbPreviewOwner)) _usbPreviewOwner = null;
+    }
+  }
+
+  Future<void> cancelUsbPreview([Object? owner]) async {
+    if (_usbPreviewOwner == null ||
+        (owner != null && !identical(owner, _usbPreviewOwner))) {
+      return;
+    }
+    _usbPreviewOwner = null;
+    try {
+      await usb?.cancelPreviews();
+    } catch (e) {
+      if (!_closed) _report('取消相机预览失败 · $e');
+    }
+  }
+
+  void setForeground(bool value) {
+    _foreground = value;
+    if (!value) unawaited(cancelUsbPreview());
+  }
+
   Future<void> _command(Future<void> Function() action) async {
     if (busy || _closed) return;
     final command = ++_commandId;
@@ -172,6 +213,7 @@ class Workspace extends ChangeNotifier {
 
   Future<void> connect() => _command(() async {
     if (usb case final backend?) {
+      usbStopNotice = null;
       await backend.startMonitoring();
       return;
     }
@@ -193,15 +235,46 @@ class Workspace extends ChangeNotifier {
     if (isUsb && !device.isMock) await camera.connect(device);
   });
 
-  Future<void> disconnect() async {
+  Future<void> disconnect() => _endSession(stopDetectionOnly: false);
+
+  Future<void> stopUsbDetection() => _endSession(stopDetectionOnly: true);
+
+  Future<void> redetectAfterReplug() => _command(() async {
+    final backend = usb;
+    if (backend == null || backend.phase != IosCameraPhase.releaseFailed) {
+      return;
+    }
+    usbStopNotice = null;
+    _clearCatalog();
+    await backend.restartMonitoringAfterReplug();
+  });
+
+  Future<void> _endSession({required bool stopDetectionOnly}) async {
     if (_closed || disconnecting) return;
+    final backend = usb;
+    if (stopDetectionOnly && backend == null) return;
     disconnecting = true;
+    usbStopNotice = null;
+    if (backend != null) _clearCatalog();
     _commandId++;
     busy = false;
     try {
       await _command(() async {
         cancelImport();
-        await camera.disconnect();
+        if (stopDetectionOnly) {
+          await backend!.stopMonitoring();
+          usbStopNotice = 'USB 设备检测已停止。';
+        } else {
+          try {
+            await camera.disconnect();
+            if (backend != null) {
+              usbStopNotice = '系统已确认关闭读卡会话，USB 设备检测已停止。';
+            }
+          } on CameraException catch (e) {
+            if (backend == null || e.code != 'notOpen') rethrow;
+            log(e.message);
+          }
+        }
         _clearCatalog();
       });
     } finally {
