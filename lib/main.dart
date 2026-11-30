@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -12,8 +13,9 @@ import 'geo/geo_page.dart';
 void main() => runApp(const PixelLinkApp());
 
 class PixelLinkApp extends StatefulWidget {
-  const PixelLinkApp({super.key, this.workspace});
+  const PixelLinkApp({super.key, this.workspace, this.createUsb});
   final Workspace? workspace;
+  final IosCameraBackend Function()? createUsb;
 
   @override
   State<PixelLinkApp> createState() => _PixelLinkAppState();
@@ -21,7 +23,9 @@ class PixelLinkApp extends StatefulWidget {
 
 class _PixelLinkAppState extends State<PixelLinkApp>
     with WidgetsBindingObserver {
-  late final Workspace _workspace;
+  late Workspace _workspace;
+  bool _changingSource = false;
+  bool get _hasUsb => Platform.isIOS || widget.createUsb != null;
   int _page = 0;
   bool _foreground = true;
 
@@ -37,8 +41,39 @@ class _PixelLinkAppState extends State<PixelLinkApp>
   @override
   void initState() {
     super.initState();
-    _workspace = widget.workspace ?? Workspace(MockCameraBackend());
+    _workspace = widget.workspace ?? _newWorkspace(usb: _hasUsb);
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  Workspace _newWorkspace({required bool usb}) => Workspace(
+    usb ? (widget.createUsb ?? IosCameraBackend.new)() : MockCameraBackend(),
+  );
+
+  Future<void> _switchSource(bool usb) async {
+    if (!_hasUsb ||
+        _changingSource ||
+        _workspace.importing ||
+        usb == _workspace.isUsb) {
+      return;
+    }
+    final previous = _workspace;
+    final owned = previous != widget.workspace;
+    final releasing = previous.close();
+    setState(() {
+      _changingSource = true;
+      _workspace = _newWorkspace(usb: usb);
+      _workspace.logs.insertAll(0, previous.logs);
+      if (_workspace.logs.length > 300) _workspace.logs.removeAt(0);
+    });
+    _updateLivePermission();
+    try {
+      await releasing;
+    } catch (e) {
+      _workspace.log('结束 ${previous.sourceLabel} 会话失败 · $e');
+    } finally {
+      if (owned) previous.dispose();
+      if (mounted) setState(() => _changingSource = false);
+    }
   }
 
   void _updateLivePermission() {
@@ -60,7 +95,7 @@ class _PixelLinkAppState extends State<PixelLinkApp>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    if (widget.workspace == null) _workspace.dispose();
+    if (widget.workspace != _workspace) _workspace.dispose();
     super.dispose();
   }
 
@@ -172,10 +207,17 @@ class _PixelLinkAppState extends State<PixelLinkApp>
                                 style: Theme.of(context).textTheme.headlineSmall
                                     ?.copyWith(fontWeight: FontWeight.bold),
                               ),
-                              const Chip(
-                                avatar: Icon(Icons.science_outlined, size: 16),
+                              Chip(
+                                avatar: Icon(
+                                  _workspace.isUsb
+                                      ? Icons.usb
+                                      : Icons.science_outlined,
+                                  size: 16,
+                                ),
                                 visualDensity: VisualDensity.compact,
-                                label: Text('模拟模式'),
+                                label: Text(
+                                  _workspace.isUsb ? 'iOS USB' : '模拟模式',
+                                ),
                               ),
                             ],
                           ),
@@ -184,18 +226,28 @@ class _PixelLinkAppState extends State<PixelLinkApp>
                             child: ListenableBuilder(
                               listenable: _workspace,
                               builder: (context, _) => IndexedStack(
+                                key: ObjectKey(_workspace),
                                 sizing: StackFit.expand,
                                 index: _page,
                                 children: [
-                                  CameraPage(workspace: _workspace),
+                                  CameraPage(
+                                    workspace: _workspace,
+                                    showSourcePicker: _hasUsb,
+                                    onSwitchSource:
+                                        _changingSource || _workspace.importing
+                                        ? null
+                                        : _switchSource,
+                                  ),
                                   LibraryPage(workspace: _workspace),
                                   GeoPage(
                                     photos: [
                                       for (final photo in _workspace.photos)
-                                        GeoPhoto.fromWallTime(
-                                          name: photo.name,
-                                          wallTime: photo.capturedAt,
-                                        ),
+                                        if (photo.capturedAt
+                                            case final capturedAt?)
+                                          GeoPhoto.fromWallTime(
+                                            name: photo.name,
+                                            wallTime: capturedAt,
+                                          ),
                                     ],
                                   ),
                                   SettingsPage(workspace: _workspace),

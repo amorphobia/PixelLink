@@ -3,11 +3,22 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import '../camera/camera.dart';
+import 'workspace.dart';
 
 String cameraTime(DateTime t) {
   String two(int n) => n.toString().padLeft(2, '0');
   return '${t.year}-${two(t.month)}-${two(t.day)}  ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
 }
+
+String photoDate(CameraPhoto photo) {
+  final shot = photo.capturedAt;
+  if (shot != null) return '拍摄 ${cameraTime(shot)}';
+  final fileDate = photo.cameraFileDate;
+  return fileDate == null ? '时间未知' : '文件 ${cameraTime(fileDate.toUtc())} UTC';
+}
+
+String photoSize(CameraPhoto photo) =>
+    photo.byteLength > 0 ? '${photo.byteLength} B' : '大小未知';
 
 class PhotoImage extends StatefulWidget {
   const PhotoImage({
@@ -57,11 +68,17 @@ class _PhotoImageState extends State<PhotoImage> {
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return Center(
-            child: IconButton.filledTonal(
-              tooltip: '重试读取预览',
-              onPressed: () => setState(_load),
-              icon: const Icon(Icons.refresh),
-            ),
+            child: widget.thumbnail
+                ? IconButton.filledTonal(
+                    tooltip: '暂时无法读取预览，点按重试 · ${snapshot.error}',
+                    onPressed: () => setState(_load),
+                    icon: const Icon(Icons.refresh),
+                  )
+                : FilledButton.tonalIcon(
+                    icon: const Icon(Icons.refresh),
+                    onPressed: () => setState(_load),
+                    label: const Text('预览不可用，重试'),
+                  ),
           );
         }
         final bytes = snapshot.data;
@@ -83,7 +100,9 @@ class _PhotoImageState extends State<PhotoImage> {
   }
 }
 
-void openPhoto(BuildContext context, CameraBackend camera, CameraPhoto photo) {
+void openPhoto(BuildContext context, Workspace workspace, CameraPhoto photo) {
+  final camera = workspace.camera;
+  final generation = workspace.sessionGeneration;
   Navigator.of(context).push(
     MaterialPageRoute<void>(
       builder: (context) => Scaffold(
@@ -94,22 +113,37 @@ void openPhoto(BuildContext context, CameraBackend camera, CameraPhoto photo) {
           title: Text(photo.name),
         ),
         body: SafeArea(
-          child: Column(
-            children: [
-              Expanded(
-                child: InteractiveViewer(
-                  maxScale: 8,
-                  child: PhotoImage(camera: camera, photo: photo),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(
-                  '${photo.format.name.toUpperCase()}  ·  ${cameraTime(photo.capturedAt)}',
-                  style: const TextStyle(color: Colors.white70),
-                ),
-              ),
-            ],
+          child: ListenableBuilder(
+            listenable: workspace,
+            builder: (context, _) {
+              if (!camera.connected ||
+                  generation != workspace.sessionGeneration ||
+                  !workspace.photos.any((p) => p.id == photo.id)) {
+                return const Center(
+                  child: Text(
+                    '此照片已离开当前相机会话。',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                );
+              }
+              return Column(
+                children: [
+                  Expanded(
+                    child: InteractiveViewer(
+                      maxScale: 8,
+                      child: PhotoImage(camera: camera, photo: photo),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Text(
+                      '${camera.device?.isMock == false ? "相机预览  ·  " : ""}${photo.format.name.toUpperCase()}  ·  ${photoSize(photo)}  ·  ${photoDate(photo)}',
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),

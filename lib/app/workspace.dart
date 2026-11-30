@@ -16,7 +16,7 @@ class Workspace extends ChangeNotifier {
         _report('相机事件错误 · $e');
       },
     );
-    log('已启动模拟工作区');
+    log('已启动 $sourceLabel 工作区');
   }
 
   final CameraBackend camera;
@@ -26,6 +26,13 @@ class Workspace extends ChangeNotifier {
   final selected = <String>{};
   final logs = <String>[];
   bool _closed = false;
+  Future<void>? _closing;
+  int _commandId = 0;
+  int _catalogEpoch = 0;
+  bool catalogLoading = false;
+  bool _catalogChangedDuringRead = false;
+  bool catalogLoaded = false;
+  bool disconnecting = false;
   bool busy = false;
   bool _liveAllowed = true;
   bool _startingLive = false;
@@ -37,6 +44,11 @@ class Workspace extends ChangeNotifier {
   double transferFraction = 0;
 
   CameraPhoto? get latest => photos.firstOrNull;
+  int get sessionGeneration => _catalogEpoch;
+  IosCameraBackend? get usb =>
+      camera is IosCameraBackend ? camera as IosCameraBackend : null;
+  bool get isUsb => usb != null;
+  String get sourceLabel => isUsb ? 'iOS USB' : '模拟相机';
   bool get canDownload =>
       camera.device?.capabilities.contains(CameraCapability.download) ?? false;
   MockCameraBackend? get simulator =>
@@ -47,12 +59,14 @@ class Workspace extends ChangeNotifier {
   }
 
   void log(String message) {
-    logs.add('${DateTime.now().toUtc().toIso8601String()}  $message');
+    logs.add(
+      '${DateTime.now().toUtc().toIso8601String()}  [$sourceLabel] $message',
+    );
     if (logs.length > 300) logs.removeAt(0);
   }
 
   String get logText => [
-    'PixelLink • 模拟相机诊断',
+    'PixelLink • $sourceLabel 诊断',
     '平台 ${Platform.operatingSystem}',
     '设备 ${camera.device?.model ?? "未连接"}',
     ...logs,
@@ -68,15 +82,27 @@ class Workspace extends ChangeNotifier {
     if (_closed) return;
     log('${event.kind.name} · ${event.message}');
     switch (event.kind) {
+      case CameraEventKind.connected:
+        if (isUsb) {
+          _clearCatalog();
+          error = null;
+        }
+      case CameraEventKind.catalogChanged:
+        if (isUsb && camera.connected) unawaited(_readUsbCatalog());
       case CameraEventKind.photoAdded:
         final photo = event.photo;
-        if (photo != null) {
+        if (isUsb) {
+          if (camera.connected) unawaited(_readUsbCatalog());
+        } else if (photo != null) {
           photos = [photo, ...photos.where((p) => p.id != photo.id)];
         }
       case CameraEventKind.disconnected:
+        if (!disconnecting) {
+          _commandId++;
+          busy = false;
+        }
         cancelImport();
-        photos = [];
-        selected.clear();
+        _clearCatalog();
       case CameraEventKind.error:
         error = event.message;
       default:
@@ -85,22 +111,70 @@ class Workspace extends ChangeNotifier {
     _refresh();
   }
 
+  void _clearCatalog() {
+    ++_catalogEpoch;
+    catalogLoading = false;
+    catalogLoaded = false;
+    _catalogChangedDuringRead = false;
+    photos = [];
+    selected.clear();
+  }
+
+  Future<void> _readUsbCatalog() async {
+    if (catalogLoading) {
+      _catalogChangedDuringRead = true;
+      return;
+    }
+    final epoch = _catalogEpoch;
+    catalogLoading = true;
+    _refresh();
+    try {
+      do {
+        _catalogChangedDuringRead = false;
+        final next = await camera.listPhotos();
+        if (_closed || epoch != _catalogEpoch || !camera.connected) return;
+        photos = next;
+        catalogLoaded = true;
+        error = null;
+        log('相机目录 · ${next.length} 个文件');
+      } while (_catalogChangedDuringRead);
+    } catch (e) {
+      if (!_closed && epoch == _catalogEpoch) _report('读取相机目录失败 · $e');
+    } finally {
+      if (epoch == _catalogEpoch) {
+        catalogLoading = false;
+        _refresh();
+      }
+    }
+  }
+
+  Future<void> reloadCatalog() async {
+    if (isUsb && camera.connected && !_closed) await _readUsbCatalog();
+  }
+
   Future<void> _command(Future<void> Function() action) async {
     if (busy || _closed) return;
+    final command = ++_commandId;
     busy = true;
     error = null;
     _refresh();
     try {
       await action();
     } catch (e) {
-      _report(e.toString());
+      if (command == _commandId && !_closed) _report(e.toString());
     } finally {
-      busy = false;
-      _refresh();
+      if (command == _commandId) {
+        busy = false;
+        _refresh();
+      }
     }
   }
 
   Future<void> connect() => _command(() async {
+    if (usb case final backend?) {
+      await backend.startMonitoring();
+      return;
+    }
     final devices = await camera.discover();
     if (devices.isEmpty) throw StateError('未发现可用设备');
     await camera.connect(devices.first);
@@ -115,17 +189,43 @@ class Workspace extends ChangeNotifier {
     log('读取存储卡 · ${photos.length} 张');
   });
 
-  Future<void> disconnect() => _command(() async {
-    cancelImport();
-    await camera.disconnect();
+  Future<void> connectDevice(CameraDevice device) => _command(() async {
+    if (isUsb && !device.isMock) await camera.connect(device);
   });
 
-  Future<void> capture() => _command(camera.capture);
+  Future<void> disconnect() async {
+    if (_closed || disconnecting) return;
+    disconnecting = true;
+    _commandId++;
+    busy = false;
+    try {
+      await _command(() async {
+        cancelImport();
+        await camera.disconnect();
+        _clearCatalog();
+      });
+    } finally {
+      disconnecting = false;
+      _refresh();
+    }
+  }
 
-  Future<void> bodyCapture() =>
-      _command(() => simulator!.simulateBodyCapture());
+  Future<void> capture() => _command(() async {
+    if (camera.device?.capabilities.contains(CameraCapability.capture) ==
+        true) {
+      await camera.capture();
+    }
+  });
+
+  Future<void> bodyCapture() => _command(() async {
+    await simulator?.simulateBodyCapture();
+  });
 
   Future<void> toggleLive() => _command(() async {
+    if (camera.device?.capabilities.contains(CameraCapability.liveView) !=
+        true) {
+      return;
+    }
     if (camera.liveViewActive) {
       await camera.stopLiveView();
     } else if (_liveAllowed) {
@@ -156,13 +256,13 @@ class Workspace extends ChangeNotifier {
   }
 
   void toggleSelection(CameraPhoto p) {
-    if (importing) return;
+    if (importing || !canDownload) return;
     if (!selected.remove(p.id)) selected.add(p.id);
     _refresh();
   }
 
   void selectAll() {
-    if (importing) return;
+    if (importing || !canDownload) return;
     if (selected.length == photos.length) {
       selected.clear();
     } else {
@@ -244,17 +344,26 @@ class Workspace extends ChangeNotifier {
   }
 
   void simulateFailure() {
-    simulator?.failNextDownload();
+    final mock = simulator;
+    if (mock == null || !mock.connected) return;
+    mock.failNextDownload();
     log('已设置下一次下载中断');
     _refresh();
   }
 
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    _closed = true;
+    _commandId++;
+    _clearCatalog();
+    cancelImport();
+    await Future.wait([_events.cancel(), camera.dispose()]);
+  }
+
   @override
   void dispose() {
-    _closed = true;
-    cancelImport();
-    unawaited(_events.cancel());
-    unawaited(camera.dispose());
+    unawaited(close());
     super.dispose();
   }
 }

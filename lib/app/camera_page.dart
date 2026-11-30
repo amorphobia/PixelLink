@@ -4,12 +4,20 @@ import 'package:material_ui/material_ui.dart';
 
 import '../camera/camera.dart';
 import 'photo_view.dart';
+import 'usb_session_panel.dart';
 import 'workspace.dart';
 
 class CameraPage extends StatelessWidget {
-  const CameraPage({super.key, required this.workspace});
+  const CameraPage({
+    super.key,
+    required this.workspace,
+    this.showSourcePicker = false,
+    this.onSwitchSource,
+  });
 
   final Workspace workspace;
+  final bool showSourcePicker;
+  final ValueChanged<bool>? onSwitchSource;
 
   @override
   Widget build(BuildContext context) {
@@ -21,59 +29,84 @@ class CameraPage extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          runSpacing: 8,
-          spacing: 16,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.circle,
-                  size: 9,
-                  color: connected ? const Color(0xff327253) : Colors.grey,
+        if (showSourcePicker) ...[
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final usb in [true, false])
+                ChoiceChip(
+                  label: Text(usb ? 'USB 相机' : '模拟相机'),
+                  selected: workspace.isUsb == usb,
+                  onSelected: onSwitchSource == null
+                      ? null
+                      : (_) => onSwitchSource!(usb),
                 ),
-                const SizedBox(width: 9),
-                Flexible(
-                  child: Text(
-                    connected ? '${device?.model} · 已连接' : '模拟相机未连接',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                ),
-              ],
-            ),
-            OutlinedButton.icon(
-              onPressed: workspace.busy || (workspace.importing && !connected)
-                  ? null
-                  : connected
-                  ? workspace.disconnect
-                  : workspace.connect,
-              icon: Icon(connected ? Icons.link_off : Icons.add_link, size: 18),
-              label: Text(connected ? '断开连接' : '连接模拟相机'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 18),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            if (constraints.maxWidth >= 900) {
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (workspace.isUsb)
+          UsbSessionPanel(workspace: workspace)
+        else
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            runSpacing: 8,
+            spacing: 16,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Expanded(flex: 2, child: preview),
-                  const SizedBox(width: 20),
-                  Expanded(child: controls),
+                  Icon(
+                    Icons.circle,
+                    size: 9,
+                    color: connected ? const Color(0xff327253) : Colors.grey,
+                  ),
+                  const SizedBox(width: 9),
+                  Flexible(
+                    child: Text(
+                      connected ? '${device?.model} · 已连接' : '模拟相机未连接',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
                 ],
+              ),
+              OutlinedButton.icon(
+                onPressed: workspace.busy || (workspace.importing && !connected)
+                    ? null
+                    : connected
+                    ? workspace.disconnect
+                    : workspace.connect,
+                icon: Icon(
+                  connected ? Icons.link_off : Icons.add_link,
+                  size: 18,
+                ),
+                label: Text(connected ? '断开连接' : '连接模拟相机'),
+              ),
+            ],
+          ),
+        const SizedBox(height: 18),
+        if (workspace.isUsb && workspace.latest == null)
+          controls
+        else
+          LayoutBuilder(
+            builder: (context, constraints) {
+              if (constraints.maxWidth >= 900) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(flex: 2, child: preview),
+                    const SizedBox(width: 20),
+                    Expanded(child: controls),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [preview, const SizedBox(height: 16), controls],
               );
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [preview, const SizedBox(height: 16), controls],
-            );
-          },
-        ),
+            },
+          ),
         if (workspace.error != null)
           Padding(
             padding: const EdgeInsets.only(top: 14),
@@ -125,7 +158,11 @@ class _CameraControls extends StatelessWidget {
               contentPadding: EdgeInsets.zero,
               title: const Text('实时取景'),
               subtitle: Text(
-                camera.liveViewActive ? 'Live View 已开启' : '光学取景器模式',
+                workspace.isUsb && !caps.contains(CameraCapability.liveView)
+                    ? 'USB 后端暂未提供实时取景'
+                    : camera.liveViewActive
+                    ? 'Live View 已开启'
+                    : '光学取景器模式',
               ),
               value: camera.liveViewActive,
               onChanged: ready && caps.contains(CameraCapability.liveView)
@@ -166,7 +203,11 @@ class _Review extends StatelessWidget {
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    live ? '实时取景' : '拍后回看',
+                    live
+                        ? '实时取景'
+                        : workspace.isUsb
+                        ? '相机照片预览'
+                        : '拍后回看',
                     style: const TextStyle(color: Colors.white),
                   ),
                   const Spacer(),
@@ -176,7 +217,7 @@ class _Review extends StatelessWidget {
                       tooltip: '放大检查',
                       color: Colors.white,
                       icon: const Icon(Icons.fullscreen),
-                      onPressed: () => openPhoto(context, camera, latest),
+                      onPressed: () => openPhoto(context, workspace, latest),
                     ),
                 ],
               ),
@@ -212,7 +253,7 @@ class _Review extends StatelessWidget {
                       )
                     : latest != null && camera.connected
                     ? InkWell(
-                        onTap: () => openPhoto(context, camera, latest),
+                        onTap: () => openPhoto(context, workspace, latest),
                         child: PhotoImage(camera: camera, photo: latest),
                       )
                     : const Center(
@@ -231,7 +272,7 @@ class _Review extends StatelessWidget {
                     ? '模拟实时帧'
                     : latest == null
                     ? '拍摄后自动显示最新照片'
-                    : '${latest.name}  ·  ${cameraTime(latest.capturedAt)}',
+                    : '${latest.name}  ·  ${photoDate(latest)}',
                 style: const TextStyle(color: Color(0xffd7dfd9), fontSize: 13),
               ),
             ),

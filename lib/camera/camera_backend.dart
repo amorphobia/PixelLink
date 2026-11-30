@@ -1,6 +1,13 @@
 import 'dart:typed_data';
 
-enum CameraCapability { capture, liveView, browse, download, photoEvents }
+enum CameraCapability {
+  capture,
+  liveView,
+  browse,
+  preview,
+  download,
+  photoEvents,
+}
 
 enum CameraFormat { jpeg, cr2 }
 
@@ -10,6 +17,8 @@ enum CameraEventKind {
   photoAdded,
   liveViewStarted,
   liveViewStopped,
+  catalogChanged,
+  diagnostic,
   error,
 }
 
@@ -19,12 +28,18 @@ class CameraDevice {
     required this.model,
     required this.isMock,
     required this.capabilities,
+    this.reconnectable = false,
+    this.vendorId,
+    this.productId,
   });
 
   final String id;
   final String model;
   final bool isMock;
   final Set<CameraCapability> capabilities;
+  final bool reconnectable;
+  final int? vendorId;
+  final int? productId;
 }
 
 class CameraPhoto {
@@ -34,16 +49,20 @@ class CameraPhoto {
     required this.format,
     required this.capturedAt,
     required this.byteLength,
+    this.cameraFileDate,
   });
 
-  /// Stable within this camera's card.
+  /// Identifies a card object; a hardware backend may scope it to one session.
   final String id;
   final String name;
   final CameraFormat format;
 
   /// EXIF wall-clock components held in a UTC DateTime to avoid host timezone
   /// conversions. Apply the camera's chosen UTC offset before matching a GPX.
-  final DateTime capturedAt;
+  final DateTime? capturedAt;
+
+  /// The camera framework's file date, when available. This is not EXIF time.
+  final DateTime? cameraFileDate;
   final int byteLength;
 }
 

@@ -63,7 +63,7 @@ class ImportStore {
     final root = await _root();
     final deviceDir = Directory('${root.path}/${_key(device.id)}');
     final photoKey =
-        '${_key(photo.id)}-${photo.capturedAt.millisecondsSinceEpoch}';
+        '${_key(photo.id)}-${photo.capturedAt?.millisecondsSinceEpoch ?? "undated"}';
     final finalDir = Directory('${deviceDir.path}/$photoKey');
     final name = photo.name;
     if (name.length > 180 ||
@@ -115,11 +115,30 @@ class ImportStore {
       } finally {
         await writer.close();
       }
-      _checkCancelled();
-      await staging.rename(finalDir.path);
+      await _publish(staging, finalDir);
       return true;
     } finally {
       if (await staging.exists()) await staging.delete(recursive: true);
+    }
+  }
+
+  Future<void> _publish(Directory staging, Directory destination) async {
+    for (var attempt = 0; ; attempt++) {
+      _checkCancelled();
+      try {
+        await staging.rename(destination.path);
+        return;
+      } on FileSystemException catch (error) {
+        // Windows can briefly deny a directory move after closing a JPEG.
+        final code = error.osError?.errorCode;
+        if (!Platform.isWindows ||
+            (code != 5 && code != 32) ||
+            attempt >= 4 ||
+            await destination.exists()) {
+          rethrow;
+        }
+        await Future<void>.delayed(Duration(milliseconds: 25 << attempt));
+      }
     }
   }
 

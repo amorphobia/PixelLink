@@ -182,7 +182,7 @@ class _GeoPageState extends State<GeoPage> {
           if (widget.photos.isEmpty)
             const Padding(
               padding: EdgeInsets.only(top: 12),
-              child: Text('连接模拟相机后，可在此查看每张照片的匹配结果。'),
+              child: Text('当前没有含可用 EXIF 拍摄时间的照片。'),
             ),
           if (offset != null && fastBy != null)
             for (final photo in widget.photos)

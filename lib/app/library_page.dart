@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'imported_page.dart';
 import 'photo_view.dart';
+import 'usb_session_panel.dart';
 import 'workspace.dart';
 
 class LibraryPage extends StatelessWidget {
@@ -24,13 +25,17 @@ class LibraryPage extends StatelessWidget {
                 spacing: 12,
                 children: [
                   Text(
-                    workspace.camera.connected
+                    workspace.isUsb
+                        ? workspace.catalogLoaded
+                              ? '相机目录 · ${photos.length} 个文件'
+                              : usbStatus(workspace)
+                        : workspace.camera.connected
                         ? '模拟存储卡 · ${photos.length} 张照片'
                         : '连接模拟相机后，可以浏览和导入存储卡中的照片。',
                   ),
                   OutlinedButton.icon(
                     icon: const Icon(Icons.folder_outlined),
-                    label: const Text('已导入照片'),
+                    label: Text(workspace.isUsb ? '本地已导入照片' : '已导入照片'),
                     onPressed: () => Navigator.of(context).push(
                       MaterialPageRoute<void>(
                         builder: (context) =>
@@ -40,7 +45,26 @@ class LibraryPage extends StatelessWidget {
                   ),
                 ],
               ),
-              if (photos.isNotEmpty) ...[
+              if (workspace.isUsb && workspace.camera.connected) ...[
+                if (workspace.catalogLoading) const LinearProgressIndicator(),
+                if (workspace.catalogLoaded && photos.isEmpty)
+                  const Text('未找到 JPEG 或 CR2 文件。'),
+                if (workspace.error != null)
+                  Text(
+                    workspace.error!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                TextButton.icon(
+                  onPressed: workspace.catalogLoading || workspace.busy
+                      ? null
+                      : workspace.reloadCatalog,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('重新读取目录'),
+                ),
+              ],
+              if (photos.isNotEmpty && workspace.canDownload) ...[
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 10,
@@ -117,8 +141,7 @@ class LibraryPage extends StatelessWidget {
                       fit: StackFit.expand,
                       children: [
                         GestureDetector(
-                          onTap: () =>
-                              openPhoto(context, workspace.camera, photo),
+                          onTap: () => openPhoto(context, workspace, photo),
                           child: PhotoImage(
                             key: ValueKey(photo.id),
                             camera: workspace.camera,
@@ -127,21 +150,22 @@ class LibraryPage extends StatelessWidget {
                             fit: BoxFit.cover,
                           ),
                         ),
-                        Positioned(
-                          top: 6,
-                          left: 6,
-                          child: Material(
-                            color: Theme.of(context).colorScheme.surface,
-                            borderRadius: BorderRadius.circular(8),
-                            child: Checkbox(
-                              value: checked,
-                              semanticLabel: '选择 ${photo.name}',
-                              onChanged: workspace.importing
-                                  ? null
-                                  : (_) => workspace.toggleSelection(photo),
+                        if (workspace.canDownload)
+                          Positioned(
+                            top: 6,
+                            left: 6,
+                            child: Material(
+                              color: Theme.of(context).colorScheme.surface,
+                              borderRadius: BorderRadius.circular(8),
+                              child: Checkbox(
+                                value: checked,
+                                semanticLabel: '选择 ${photo.name}',
+                                onChanged: workspace.importing
+                                    ? null
+                                    : (_) => workspace.toggleSelection(photo),
+                              ),
                             ),
                           ),
-                        ),
                       ],
                     ),
                   ),
@@ -157,8 +181,8 @@ class LibraryPage extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
                     child: Text(
-                      '${photo.format.name.toUpperCase()} · ${cameraTime(photo.capturedAt)}',
-                      maxLines: 2,
+                      '${photo.format.name.toUpperCase()} · ${photoSize(photo)}\n${photoDate(photo)}',
+                      maxLines: 3,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),

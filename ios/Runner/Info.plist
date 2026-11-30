@@ -8,6 +8,8 @@
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
 	<string>PixelLink</string>
+	<key>NSCameraUsageDescription</key>
+	<string>PixelLink 需要访问通过 USB 连接的相机，以读取存储卡目录和显示照片预览。</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

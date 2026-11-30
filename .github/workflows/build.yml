@@ -66,6 +66,7 @@ jobs:
           test -x "$app/Runner"
           test ! -e "$app/embedded.mobileprovision"
           plutil -lint "$app/Info.plist"
+          test -n "$(plutil -extract NSCameraUsageDescription raw "$app/Info.plist")"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$app" "$RUNNER_TEMP/ipa/Payload/Runner.app"
           (cd "$RUNNER_TEMP/ipa" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/PixelLink-unsigned.ipa" Payload)

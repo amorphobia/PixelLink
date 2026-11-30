@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'workspace.dart';
+import 'usb_session_panel.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, required this.workspace});
@@ -85,11 +86,15 @@ class _SettingsPageState extends State<SettingsPage> {
       padding: const EdgeInsets.only(bottom: 24),
       children: [
         Text('设备与存储', style: Theme.of(context).textTheme.titleMedium),
-        const ListTile(
+        ListTile(
           contentPadding: EdgeInsets.zero,
-          leading: Icon(Icons.usb),
-          title: Text('USB 相机接入'),
-          subtitle: Text('iOS / Android 真机接入尚未实现。当前使用模拟设备和测试照片。'),
+          leading: const Icon(Icons.usb),
+          title: const Text('USB 相机接入'),
+          subtitle: Text(
+            w.isUsb
+                ? 'iOS ImageCaptureCore · ${usbStatus(w)}'
+                : '当前使用模拟设备和测试照片。iOS 可在拍摄工作台选择 USB 相机；Android 的 USB 接入尚未实现。',
+          ),
         ),
         ListTile(
           contentPadding: EdgeInsets.zero,
@@ -99,24 +104,26 @@ class _SettingsPageState extends State<SettingsPage> {
             w.store.location ?? '应用文档目录 / PixelLink / Imports',
           ),
         ),
-        const Divider(height: 28),
-        Text('传输诊断', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 6),
-        const Text('让下一次实际下载中断一次，再到照片页重试所选项目。'),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed:
-                w.simulator != null &&
-                    w.camera.connected &&
-                    !w.importing &&
-                    !w.busy
-                ? w.simulateFailure
-                : null,
-            icon: const Icon(Icons.sync_problem_outlined),
-            label: const Text('模拟一次传输失败'),
+        if (!w.isUsb) ...[
+          const Divider(height: 28),
+          Text('传输诊断', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 6),
+          const Text('让下一次实际下载中断一次，再到照片页重试所选项目。'),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed:
+                  w.simulator != null &&
+                      w.camera.connected &&
+                      !w.importing &&
+                      !w.busy
+                  ? w.simulateFailure
+                  : null,
+              icon: const Icon(Icons.sync_problem_outlined),
+              label: const Text('模拟一次传输失败'),
+            ),
           ),
-        ),
+        ],
         const Divider(height: 28),
         Text('诊断日志', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 10),

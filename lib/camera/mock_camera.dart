@@ -23,6 +23,7 @@ class MockCameraBackend implements CameraBackend {
       CameraCapability.capture,
       CameraCapability.liveView,
       CameraCapability.browse,
+      CameraCapability.preview,
       CameraCapability.download,
       CameraCapability.photoEvents,
     },
@@ -284,7 +285,7 @@ class MockCameraBackend implements CameraBackend {
 
   Uint8List _original(int index) => makeMockOriginal(
     _originals[_card[index].sample],
-    _card[index].photo.capturedAt,
+    _card[index].photo.capturedAt!,
   );
 
   @override

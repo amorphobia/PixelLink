@@ -1,6 +1,6 @@
 # PixelLink
 
-PixelLink 是一个用 Flutter 编写的开源 DSLR 相机伴侣原型。第一阶段可在 Windows、Android 和 iOS 上运行同一个离线模拟器。目标机型为 Canon EOS Kiss X5（EOS 600D / Rebel T3i）。三个平台的 USB 实机接入均待验证。
+PixelLink 是一个用 Flutter 编写的开源 DSLR 相机伴侣。iOS 测试版通过 USB 发现 Canon EOS Kiss X5（EOS 600D / Rebel T3i）、打开只读会话并列出存储卡照片，兼容性待真机验证。Windows、Android 和 iOS 也可以使用同一个离线模拟器。
 
 ## 从 Windows 开始
 
@@ -23,6 +23,16 @@ flutter build windows --release
 ```
 
 在 Windows 上调试 Android 时，先在 Android Studio 安装 SDK、命令行工具与模拟器，或连接已开启 USB 调试的手机。运行 `flutter doctor --android-licenses`、`flutter devices`，再用 `flutter run -d <设备ID>` 启动。开发 APK 可用 `flutter build apk --release` 构建，输出为 `build/app/outputs/flutter-apk/app-release.apk`。[Android 开发环境](https://docs.flutter.dev/platform-integration/android/setup)
+
+## 在 iPhone 上测试 USB 相机
+
+1. 用 SideStore 安装本次 CI 生成的未签名 IPA。准备一张已有 JPEG 或 CR2 的存储卡，记下几个文件名。如果同时拍过 RAW+JPEG，可用同名、不同扩展名的一对文件核对目录。
+2. 解锁 iPhone，在拍摄工作台的 USB 模式点「检测 USB 相机」。用支持数据传输的 Mini-USB 线和适合手机接口的相机转接器接上机身，打开相机电源，允许系统提示的访问请求。[Apple 相机转接器说明](https://support.apple.com/en-gb/118280)
+3. 在发现列表中选择自己的相机，等待会话打开及存储卡目录读完。在「照片」页核对相机中的真实文件名、格式及数量。首次测试也可观察空卡与大卡的界面状态。
+4. 保持应用在前台，拔掉数据线，确认连接状态改变且旧卡片列表清空。重新接上同一台相机，检查目录是否重新读取；如果设备身份无法确认，重新选择机身。再试一次在目录加载期间拔线。
+5. 若授权、识别、打开会话或重连失败，到「设置与诊断」导出日志，并记录 iPhone 型号、iOS 版本、相机型号、线材及转接器，以及故障发生在哪一步。若始终停在等待设备，可退出 PixelLink 后在系统「照片」中查看同一连线能否识别相机；这个结果有助于区分系统连线问题与 PixelLink 的设备识别问题。
+
+本次真机验收范围是识别、目录和重连。真机导入原件、遥控快门和 Live View 属于后续里程碑。
 
 ## 用模拟相机试拍
 
@@ -48,10 +58,10 @@ Push、Pull Request、手动运行（Actions → PixelLink → Run workflow）�
 
 ## 功能边界与后续开发
 
-| 范围 | 第一阶段 |
+| 范围 | 当前实现 |
 | --- | --- |
-| 相机 | Mock 设备发现、连接、快门、拍后回看、Live View 和分块下载。iOS ImageCaptureCore 和 Android USB Host 实现属于后续阶段。 |
-| 文件 | 导入模拟 JPEG；照片模型预留 CR2。真实机身 JPEG/CR2 的枚举、缩略图、传输完整性尚待实测。 |
+| 相机 | iOS 的 ImageCaptureCore 只读会话、目录和热插拔待真机验收。模拟相机支持快门、拍后回看、Live View 和分块下载。Android USB Host 接入属于后续阶段。 |
+| 文件 | iOS 从相机目录列出 JPEG 和 CR2。模拟模式可批量导入 JPEG；真机原件下载和字节完整性验证属于后续阶段。 |
 | 位置 | GPX 文件导入、UTC 时间换算、相机时钟校正和受限插值。坐标仅在当前会话预览。 |
 | 后续地理标记 | 手机 GPS 记录与 GPX 导出、系统分享接收、位置持久化、手工改点、系统相册写入和导出 JPEG 的 EXIF GPS 验证。RAW 继续保留原件。 |
 

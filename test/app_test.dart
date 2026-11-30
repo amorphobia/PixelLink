@@ -12,6 +12,121 @@ import 'package:pixellink/main.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  testWidgets(
+    'USB mode lists only camera files and fences late reads across replug',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      const calls = MethodChannel('pixellink/ios_camera');
+      const events = MethodChannel('pixellink/ios_camera/events');
+      const device = {
+        'id': 'test-body',
+        'model': 'USB test camera',
+        'reconnectable': true,
+        'vendorId': 0x04a9,
+        'productId': 0x3218,
+      };
+      Map<String, Object> image(String name) => {
+        'id': 'object-1',
+        'name': name,
+        'format': 'cr2',
+        'byteLength': 2048,
+      };
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final methods = <String>[];
+      final old = Completer<List<Object>>();
+      var holdNext = false;
+      var filename = 'FIRST.CR2';
+      messenger.setMockMethodCallHandler(events, (call) async => null);
+      messenger.setMockMethodCallHandler(calls, (call) async {
+        methods.add(call.method);
+        switch (call.method) {
+          case 'discover':
+            return [];
+          case 'connect':
+          case 'disconnect':
+          case 'dispose':
+            return null;
+          case 'listPhotos':
+            if (holdNext) {
+              holdNext = false;
+              return old.future;
+            }
+            return [image(filename)];
+          case 'preview':
+            throw PlatformException(code: 'previewUnavailable');
+          default:
+            fail('Unexpected USB operation ${call.method}');
+        }
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(calls, null);
+        messenger.setMockMethodCallHandler(events, null);
+      });
+      Future<void> plugEvent(String type) async {
+        tester.binding.channelBuffers.push(
+          events.name,
+          events.codec.encodeSuccessEnvelope({'type': type, 'device': device}),
+          (_) {},
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await tester.pumpWidget(PixelLinkApp(createUsb: IosCameraBackend.new));
+      expect(methods, isEmpty);
+      expect(find.text('模拟机身快门'), findsNothing);
+      await tester.tap(find.text('检测 USB 相机'));
+      await tester.pumpAndSettle();
+      expect(find.text('等待插入 USB 相机'), findsOneWidget);
+      await plugEvent('deviceAdded');
+      expect(find.textContaining('04A9:3218'), findsOneWidget);
+      await tester.tap(find.text('USB test camera'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '遥控快门'))
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).onChanged,
+        isNull,
+      );
+      await tester.tap(find.text('照片'));
+      await tester.pumpAndSettle();
+      expect(find.text('FIRST.CR2'), findsOneWidget);
+      expect(find.textContaining('时间未知'), findsOneWidget);
+      expect(find.text('导入所选'), findsNothing);
+
+      holdNext = true;
+      await tester.tap(find.text('重新读取目录'));
+      await tester.pump();
+      await plugEvent('deviceRemoved');
+      expect(find.text('FIRST.CR2'), findsNothing);
+      filename = 'SECOND.CR2';
+      await plugEvent('deviceAdded');
+      expect(find.text('SECOND.CR2'), findsOneWidget);
+      old.complete([image('STALE.CR2')]);
+      await tester.pumpAndSettle();
+      expect(find.text('STALE.CR2'), findsNothing);
+      expect(find.text('SECOND.CR2'), findsOneWidget);
+      await tester.tap(find.text('相机'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('模拟相机'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('连接模拟相机'),
+        findsOneWidget,
+        reason:
+            'USB calls: $methods. Screen: ${tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(" / ")}',
+      );
+      expect(find.text('模拟机身快门'), findsOneWidget);
+      expect(methods, contains('dispose'));
+    },
+  );
+
   testWidgets('desktop controls show body capture with Live View off', (
     tester,
   ) async {
@@ -141,7 +256,7 @@ void main() {
         expect(await files(), hasLength(2));
         await workspace.importSelected();
         final copied = await files();
-        expect(copied, hasLength(3));
+        expect(copied, hasLength(3), reason: workspace.logText);
         final newestFile = copied.singleWhere(
           (f) => f.uri.pathSegments.last == latest.name,
         );
@@ -186,7 +301,7 @@ void main() {
         expect(workspace.selected, hasLength(3));
         expect(await workspace.store.listOriginals(), isEmpty);
         await workspace.importSelected();
-        expect(await files(), hasLength(3));
+        expect(await files(), hasLength(3), reason: workspace.logText);
       },
     );
   });
