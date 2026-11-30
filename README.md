@@ -55,4 +55,10 @@ Push、Pull Request、手动运行（Actions → PixelLink → Run workflow）�
 | 位置 | GPX 文件导入、UTC 时间换算、相机时钟校正和受限插值。坐标仅在当前会话预览。 |
 | 后续地理标记 | 手机 GPS 记录与 GPX 导出、系统分享接收、位置持久化、手工改点、系统相册写入和导出 JPEG 的 EXIF GPS 验证。RAW 继续保留原件。 |
 
-架构、依赖和下一阶段的真机验收步骤见[开发说明](docs/development.md)。项目新增代码和模拟素材采用 [MIT](LICENSE) 许可。Flutter 工程模板和第三方组件保留各自许可证。
+架构、依赖和下一阶段的真机验收步骤见[开发说明](docs/development.md)。
+
+## 开源许可
+
+Copyright © 2026 PixelLink contributors.
+
+PixelLink 自有代码和模拟素材采用 GNU 通用公共许可证，仅限第 3 版（`GPL-3.0-only`）。Flutter 工程模板和第三方组件适用各自的许可证。[项目许可证全文](LICENSE) · [第三方依赖与许可](docs/development.md#依赖与许可)

@@ -151,8 +151,12 @@ class _SettingsPageState extends State<SettingsPage> {
         Align(
           alignment: Alignment.centerLeft,
           child: TextButton(
-            onPressed: () =>
-                showLicensePage(context: context, applicationName: 'PixelLink'),
+            onPressed: () => showLicensePage(
+              context: context,
+              applicationName: 'PixelLink',
+              applicationLegalese:
+                  'Copyright © 2026 PixelLink contributors.\nGPL-3.0-only',
+            ),
             child: const Text('开源许可'),
           ),
         ),
