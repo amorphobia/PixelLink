@@ -30,6 +30,7 @@ final class CameraPreviews {
   private let decoder = DispatchQueue(label: "pixellink.usb.preview", qos: .userInitiated)
   private var waiting: [Request] = []
   private var active: Request?
+  var hasOutstandingRead: Bool { active?.awaitingUSB == true || !waiting.isEmpty }
   private var cancelled = false
   private var issued = 0
   private var received = 0

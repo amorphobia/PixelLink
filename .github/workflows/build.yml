@@ -58,6 +58,10 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       - run: xcodebuild -version
+      - name: Verify Canon PTP packet fixtures
+        run: |
+          xcrun swiftc ios/Runner/CanonEOSWire.swift ios/RunnerTests/CanonEOSWireChecks.swift -o "$RUNNER_TEMP/canon-wire-checks"
+          "$RUNNER_TEMP/canon-wire-checks"
       - run: flutter pub get --enforce-lockfile
       - run: flutter build ios --release --no-codesign --no-pub
       - name: Package and inspect IPA

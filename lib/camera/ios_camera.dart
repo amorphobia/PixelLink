@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 
 import 'camera_backend.dart';
 
+part 'ios_canon_tether.dart';
+
 enum IosCameraPhase {
   idle,
   authorizing,
@@ -17,7 +19,7 @@ enum IosCameraPhase {
   error,
 }
 
-/// Read-only ImageCaptureCore client. Session numbers fence both asynchronous
+/// ImageCaptureCore client. Session numbers fence both asynchronous
 /// replies and native notifications, including when the same body is replugged.
 class IosCameraBackend implements CameraBackend {
   IosCameraBackend({
@@ -42,6 +44,7 @@ class IosCameraBackend implements CameraBackend {
   Completer<Never>? _discoveryCancelled;
   Map<String, CameraDevice?>? _discoveryChanges;
   _CameraSession? _session;
+  _CanonTetherRun? _tether;
   Future<void>? _opening;
   Future<void>? _releaseFuture;
   int? _monitor;
@@ -54,6 +57,35 @@ class IosCameraBackend implements CameraBackend {
   IosCameraPhase _phase = IosCameraPhase.idle;
 
   IosCameraPhase get phase => _phase;
+  bool get canStartCanonTether =>
+      connected && device?.vendorId == 0x04a9 && device?.productId == 0x3218;
+  CanonTetherPhase get canonTetherPhase =>
+      _tether?.phase ?? CanonTetherPhase.idle;
+  int get canonObjectEvents => _tether?.handles.length ?? 0;
+  List<CameraPhoto> get canonNewPhotos =>
+      List.unmodifiable(_tether?.added ?? const <CameraPhoto>[]);
+  String? get canonTetherError => _tether?.error?.message;
+  String? get canonTetherErrorCode => _tether?.error?.code;
+
+  /// Called only from the operator's explicit experimental-mode control.
+  Future<void> startCanonTether() {
+    final session = _session;
+    if (!canStartCanonTether || session == null || _disposed) {
+      return Future.error(
+        const CameraException(
+          'unsupported',
+          '仅支持已连接的 EOS Kiss X5 / 600D / Rebel T3i',
+        ),
+      );
+    }
+    if (_releaseFuture != null || canonTetherPhase != CanonTetherPhase.idle) {
+      return Future.error(const CameraException('busy', '请先结束当前 USB 操作'));
+    }
+    final run = _tether = _CanonTetherRun(this, session, ++_nextId);
+    return run.start();
+  }
+
+  Future<void> stopCanonTether() => _tether?.stop() ?? Future.value();
   bool get _manualRelease =>
       _phase == IosCameraPhase.releasing ||
       _phase == IosCameraPhase.releaseFailed;
@@ -92,7 +124,13 @@ class IosCameraBackend implements CameraBackend {
     } on TimeoutException {
       throw CameraException('timeout', 'USB $method 超时，可重试');
     } on PlatformException catch (e) {
-      throw CameraException(e.code, e.message ?? 'USB $method 失败（${e.code}）');
+      final details = e.details;
+      final cleanup = details is Map ? details['cleanupRequired'] : null;
+      throw CameraException(
+        e.code,
+        e.message ?? 'USB $method 失败（${e.code}）',
+        cleanupRequired: cleanup is bool ? cleanup : null,
+      );
     } on MissingPluginException {
       throw const CameraException('unsupported', '此平台未注册 iOS USB 相机通道');
     }
@@ -152,7 +190,12 @@ class IosCameraBackend implements CameraBackend {
         ..clear()
         ..addAll(snapshot);
       if (_session == null) _phase = IosCameraPhase.waiting;
-      _emit(CameraEventKind.diagnostic, '发现 ${_known.length} 台 USB 相机');
+      _emit(
+        CameraEventKind.diagnostic,
+        _known.isEmpty
+            ? '当前设备快照为空，仍在监听 USB 相机'
+            : '当前设备快照 · ${_known.length} 台 USB 相机',
+      );
       _tryReconnect();
       return devices;
     } catch (error) {
@@ -250,6 +293,11 @@ class IosCameraBackend implements CameraBackend {
     CameraException error = _gone,
   }) {
     final old = _session;
+    if (_tether != null && canonTetherPhase != CanonTetherPhase.idle) {
+      _emit(CameraEventKind.diagnostic, 'USB 会话结束，已停止联机实验监听；相机设置的恢复情况未确认');
+    }
+    _tether?.interrupt(error);
+    _tether = null;
     _session = null;
     _opening = null;
     _catalog = null;
@@ -300,6 +348,10 @@ class IosCameraBackend implements CameraBackend {
     final monitor = _monitor;
     _reconnectId = null;
     _lastSelection = null;
+    if (session != null && canonTetherPhase != CanonTetherPhase.idle) {
+      await stopCanonTether();
+      if (!identical(_session, session)) throw _gone;
+    }
     _phase = IosCameraPhase.releasing;
     _cancelDiscovery();
     _known.clear();
@@ -437,6 +489,9 @@ class IosCameraBackend implements CameraBackend {
       }
       if (session == null || epoch != session.number) return;
       switch (type) {
+        case 'canonObjectAdded':
+        case 'canonTetherError':
+          _tether?.onEvent(raw);
         case 'sessionOpened':
           if (_phase == IosCameraPhase.connecting) {
             _phase = IosCameraPhase.reading;
@@ -523,6 +578,13 @@ class IosCameraBackend implements CameraBackend {
         final photo = _parsePhoto(item, session.number);
         if (!ids.add(photo.id)) throw _invalid('重复照片标识');
         photos.add(photo);
+      }
+      final tether = _tether;
+      if (tether != null && tether.observe(photos)) {
+        _emit(
+          CameraEventKind.diagnostic,
+          'ImageCaptureCore 目录已新增 ${tether.added.length} 个文件',
+        );
       }
       return List.unmodifiable(photos);
     }

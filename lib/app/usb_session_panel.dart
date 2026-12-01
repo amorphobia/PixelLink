@@ -9,14 +9,14 @@ String usbStatus(Workspace w) {
     IosCameraPhase.idle => w.usbStopNotice ?? 'USB 检测尚未启动',
     IosCameraPhase.authorizing => '正在请求相机访问权限',
     IosCameraPhase.waiting =>
-      usb.devices.isEmpty ? '等待插入 USB 相机' : '选择相机以读取存储卡',
+      usb.devices.isEmpty ? '正在等待系统识别 USB 相机' : '选择相机以读取存储卡',
     IosCameraPhase.connecting => '正在打开相机会话',
     IosCameraPhase.reading => '正在读取相机存储卡',
     IosCameraPhase.ready => w.catalogLoading ? '正在读取相机目录' : 'USB 相机已连接',
     IosCameraPhase.releasing =>
       usb.pendingDevice == null ? '正在停止 USB 检测' : '正在关闭读卡会话并停止 USB 检测',
     IosCameraPhase.releaseFailed =>
-      usb.pendingDevice == null ? '停止 USB 检测失败' : '释放机身未完成',
+      usb.pendingDevice == null ? '停止 USB 检测失败' : '断开相机未完成',
     IosCameraPhase.denied => '相机访问权限被拒绝，请检查 iOS 设置后重试',
     IosCameraPhase.error => 'USB 相机会话出错',
   };
@@ -49,6 +49,9 @@ class UsbSessionPanel extends StatelessWidget {
           children: [
             Text(usbStatus(w), style: Theme.of(context).textTheme.titleMedium),
             if (device != null) Text(device.model),
+            if (usb.phase == IosCameraPhase.waiting && usb.devices.isEmpty)
+              const Text('Kiss X5 实测可先接数据线，再打开相机电源。保持检测，等待设备出现在列表中。'),
+            if (!inSession && w.tetherNotice != null) Text(w.tetherNotice!),
             if (waiting) ...[
               const SizedBox(height: 8),
               const LinearProgressIndicator(),
@@ -59,16 +62,12 @@ class UsbSessionPanel extends StatelessWidget {
                     ? '目录已读，未找到 JPEG 或 CR2 文件。'
                     : '已读取 ${w.photos.length} 个文件，可在照片页浏览。',
               ),
-            if (inSession || failedRelease || w.usbStopNotice != null)
-              const Text(
-                '使用机身快门前先结束读卡。若机身仍显示 BUSY，请拔下 USB 线。拍完后确认已接线，再检测相机读取存储卡。',
-              ),
             const SizedBox(height: 10),
             if (inSession)
               OutlinedButton.icon(
                 onPressed: releasing ? null : w.disconnect,
                 icon: const Icon(Icons.link_off),
-                label: Text(failedRelease ? '重试释放机身' : '释放机身以拍摄'),
+                label: Text(failedRelease ? '重试断开相机' : '断开相机'),
               )
             else if (!failedRelease)
               OutlinedButton.icon(
@@ -77,6 +76,8 @@ class UsbSessionPanel extends StatelessWidget {
                 label: Text(
                   usb.phase == IosCameraPhase.idle && w.usbStopNotice == null
                       ? '检测 USB 相机'
+                      : usb.phase == IosCameraPhase.waiting
+                      ? '刷新设备列表'
                       : '重新检测 USB 相机',
                 ),
               ),

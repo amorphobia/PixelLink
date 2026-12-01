@@ -41,6 +41,11 @@ void main() {
       (calls.lastWhere((call) => call.method == 'connect').arguments
               as Map)['session']
           as int;
+  int experiment() =>
+      calls
+              .lastWhere((c) => c.method == 'startCanonTether')
+              .arguments['experiment']
+          as int;
   int monitor() =>
       calls.lastWhere((call) => call.method == 'discover').arguments['monitor']
           as int;
@@ -272,6 +277,289 @@ void main() {
     await notify({'type': 'sessionOpened', 'session': old});
     expect(camera.connected, isTrue);
     expect(latestSession(), isNot(old));
+  });
+
+  test(
+    'only an explicit request on the matching USB model can enter tether mode',
+    () async {
+      native = (call) async => call.method == 'discover' ? [other] : null;
+      await camera.startMonitoring();
+      await camera.connect(camera.devices.single);
+      expect(camera.canStartCanonTether, isFalse);
+      await expectLater(
+        camera.startCanonTether(),
+        throwsA(isA<CameraException>()),
+      );
+      expect(calls.where((c) => c.method == 'startCanonTether'), isEmpty);
+    },
+  );
+
+  test(
+    'Canon object evidence is distinct from actual new ICC catalog files',
+    () async {
+      var rows = [file];
+      final messages = <String>[];
+      final listener = camera.events.listen((e) => messages.add(e.message));
+      addTearDown(listener.cancel);
+      native = (call) async => switch (call.method) {
+        'discover' => [body],
+        'listPhotos' => rows,
+        'startCanonTether' => {'state': 'active'},
+        'stopCanonTether' => {'state': 'stopped'},
+        _ => null,
+      };
+      await camera.startMonitoring();
+      await camera.connect(camera.devices.single);
+      expect(camera.canStartCanonTether, isTrue);
+      expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+      expect(calls.where((c) => c.method == 'startCanonTether'), isEmpty);
+      await camera.startCanonTether();
+      expect(calls.map((c) => c.method), [
+        'discover',
+        'connect',
+        'listPhotos',
+        'startCanonTether',
+      ]);
+      final event = {
+        'type': 'canonObjectAdded',
+        'session': latestSession(),
+        'experiment': experiment(),
+        'handle': 34,
+      };
+      await notify(event);
+      await notify({...event, 'source': 'ptp'});
+      expect(camera.canonObjectEvents, 1);
+      expect(messages.where((m) => m.contains('对象通知')), [
+        '收到佳能 EOS 对象通知 #1 · 句柄 0x22',
+      ]);
+      expect(camera.canonNewPhotos, isEmpty);
+      await camera.listPhotos();
+      expect(camera.canonNewPhotos, isEmpty);
+      rows = [
+        file,
+        {...file, 'id': '5', 'name': 'IMG_0043.CR2'},
+      ];
+      await camera.listPhotos();
+      await camera.listPhotos();
+      expect(camera.canonNewPhotos.single.name, 'IMG_0043.CR2');
+      await notify({...event, 'handle': 35, 'source': 'ptp'});
+      expect(camera.canonObjectEvents, 2);
+      expect(messages, contains('收到标准 PTP 对象通知 #2 · 句柄 0x23'));
+      expect(camera.canonNewPhotos, hasLength(1));
+      rows = [
+        ...rows,
+        {...file, 'id': '6', 'name': 'IMG_0044.CR2'},
+      ];
+      await notify({'type': 'catalogChanged', 'session': latestSession()});
+      await camera.listPhotos();
+      expect(camera.canonNewPhotos.map((p) => p.name), [
+        'IMG_0043.CR2',
+        'IMG_0044.CR2',
+      ]);
+      await camera.stopCanonTether();
+      expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+      expect(camera.canonObjectEvents, 2);
+      expect(camera.canonNewPhotos, hasLength(2));
+      await camera.startCanonTether();
+      await notify(event);
+      expect(camera.canonObjectEvents, 0);
+      expect(camera.canonNewPhotos, isEmpty);
+    },
+  );
+
+  test('failed control permission leaves read-only session usable; partial setup needs cleanup', () async {
+    var refuse = true;
+    var clean = false;
+    native = (call) async => switch (call.method) {
+      'discover' => [body],
+      'listPhotos' => [file],
+      'startCanonTether' => throw PlatformException(
+        code: refuse ? 'permissionDenied' : 'setupFailed',
+        details: {'cleanupRequired': !refuse},
+      ),
+      'stopCanonTether' =>
+        clean
+            ? {'state': 'stopped'}
+            : throw PlatformException(code: 'cleanupFailed'),
+      'disconnect' => closed,
+      _ => null,
+    };
+    await camera.startMonitoring();
+    await camera.connect(camera.devices.single);
+    await expectLater(
+      camera.startCanonTether(),
+      throwsA(isA<CameraException>()),
+    );
+    expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+    expect(camera.canonTetherErrorCode, 'permissionDenied');
+    expect((await camera.listPhotos()).single.name, file['name']);
+    refuse = false;
+    await expectLater(
+      camera.startCanonTether(),
+      throwsA(isA<CameraException>()),
+    );
+    expect(camera.canonTetherPhase, CanonTetherPhase.cleanupFailed);
+    await expectLater(camera.disconnect(), throwsA(isA<CameraException>()));
+    expect(camera.connected, isTrue);
+    expect(camera.canonTetherErrorCode, 'cleanupFailed');
+    expect(calls.where((c) => c.method == 'disconnect'), isEmpty);
+    clean = true;
+    await camera.disconnect();
+    expect(calls.sublist(calls.length - 2).map((c) => c.method), [
+      'stopCanonTether',
+      'disconnect',
+    ]);
+    expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+  });
+
+  test(
+    'a confirmed late recovery clears only its own failed experiment',
+    () async {
+      native = (call) async => switch (call.method) {
+        'discover' => [body],
+        'listPhotos' => [],
+        'startCanonTether' => {'state': 'active'},
+        'stopCanonTether' => throw PlatformException(code: 'cleanupFailed'),
+        _ => null,
+      };
+      await camera.startMonitoring();
+      await camera.connect(camera.devices.single);
+      await camera.startCanonTether();
+      final token = {'session': latestSession(), 'experiment': experiment()};
+      await notify({...token, 'type': 'canonObjectAdded', 'handle': 9});
+      await expectLater(
+        camera.stopCanonTether(),
+        throwsA(isA<CameraException>()),
+      );
+      final recovered = {
+        ...token,
+        'type': 'canonTetherError',
+        'code': 'recovered',
+        'cleanupRequired': false,
+      };
+      await notify({...recovered, 'experiment': -1});
+      await notify({...recovered, 'session': -1});
+      await notify({...recovered, 'cleanupRequired': true});
+      expect(camera.canonTetherPhase, CanonTetherPhase.cleanupFailed);
+      expect(camera.canonTetherErrorCode, 'cleanupFailed');
+      await notify(recovered);
+      await notify(recovered);
+      expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+      expect(camera.canonTetherErrorCode, isNull);
+      expect(camera.canonObjectEvents, 1);
+      await camera.startCanonTether();
+      await notify(recovered);
+      expect(camera.canonTetherPhase, CanonTetherPhase.active);
+    },
+  );
+
+  test('stop cancels authorization; late start and duplicate events cannot reactivate experiment', () async {
+    final started = Completer<void>();
+    final delayed = Completer<Object?>();
+    final stop = Completer<Object?>();
+    native = (call) async {
+      switch (call.method) {
+        case 'discover':
+          return [body];
+        case 'listPhotos':
+          return [];
+        case 'startCanonTether':
+          started.complete();
+          return delayed.future;
+        case 'stopCanonTether':
+          return stop.future;
+        default:
+          return null;
+      }
+    };
+    await camera.startMonitoring();
+    await camera.connect(camera.devices.single);
+    final opening = expectLater(
+      camera.startCanonTether(),
+      throwsA(
+        isA<CameraException>().having((e) => e.code, 'code', 'cancelled'),
+      ),
+    );
+    await started.future;
+    final closing = camera.stopCanonTether();
+    final repeated = camera.stopCanonTether();
+    expect(camera.canonTetherPhase, CanonTetherPhase.stopping);
+    expect(calls.where((c) => c.method == 'stopCanonTether'), hasLength(1));
+    delayed.complete({'state': 'active'});
+    await opening;
+    await notify({
+      'type': 'canonObjectAdded',
+      'session': latestSession(),
+      'experiment': experiment(),
+      'handle': 2,
+    });
+    expect(camera.canonObjectEvents, 0);
+    stop.complete({'state': 'stopped'});
+    await Future.wait([closing, repeated]);
+    expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+  });
+
+  test(
+    'interruption before baseline completes sends no control request',
+    () async {
+      final gate = Completer<Object?>();
+      native = (call) async => switch (call.method) {
+        'discover' => [body],
+        'listPhotos' => gate.future,
+        _ => null,
+      };
+      await camera.startMonitoring();
+      await camera.connect(camera.devices.single);
+      final starting = expectLater(
+        camera.startCanonTether(),
+        throwsA(isA<CameraException>()),
+      );
+      await camera.stopCanonTether();
+      await starting;
+      gate.complete([file]);
+      expect(calls.where((c) => c.method.endsWith('CanonTether')), isEmpty);
+      expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+    },
+  );
+
+  test('native polling failure, rollback and physical replug never restart control mode', () async {
+    native = (call) async => switch (call.method) {
+      'discover' => [body],
+      'listPhotos' => [],
+      'startCanonTether' => {'state': 'active'},
+      'stopCanonTether' => {'state': 'stopped'},
+      _ => null,
+    };
+    await camera.startMonitoring();
+    await camera.connect(camera.devices.single);
+    await camera.startCanonTether();
+    final failure = {
+      'type': 'canonTetherError',
+      'session': latestSession(),
+      'experiment': experiment(),
+      'code': 'pollFailed',
+      'message': 'GetEvent failed',
+      'cleanupRequired': true,
+    };
+    await notify(failure);
+    await notify(failure);
+    expect(camera.canonTetherPhase, CanonTetherPhase.cleanupFailed);
+    expect(camera.canonTetherErrorCode, 'pollFailed');
+    await camera.stopCanonTether();
+    await camera.startCanonTether();
+    await notify({
+      ...failure,
+      'experiment': experiment(),
+      'cleanupRequired': false,
+    });
+    expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+    await camera.startCanonTether();
+    await notify({'type': 'deviceRemoved', 'device': body});
+    await notify({'type': 'deviceAdded', 'device': body});
+    await notify(failure);
+    expect(camera.connected, isTrue);
+    expect(camera.canonTetherPhase, CanonTetherPhase.idle);
+    expect(calls.where((c) => c.method == 'startCanonTether'), hasLength(3));
   });
 
   test('manual release waits for confirmed close AND browser stop, retries same session on failure', () async {

@@ -155,6 +155,17 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
     case "cancelPreviews":
       if let active = session, active.token == token { active.cancelPreviews() }
       result(nil)
+    case "startCanonTether", "stopCanonTether":
+      guard let active = session, active.isReady, active.token == token,
+            let id = args["experiment"] as? Int, id > 0 else {
+        result(FlutterError(code: "disconnected", message: "USB 会话或实验编号无效",
+                            details: ["cleanupRequired": false])); return
+      }
+      if call.method == "startCanonTether" {
+        active.startCanon(id, result: result)
+      } else {
+        active.stopCanon(id, result: result)
+      }
     case "listPhotos", "preview":
       guard let active = session, active.token == token, active.isReady else {
         result(cameraError("disconnected", "USB 相机会话未就绪或已结束")); return
@@ -347,6 +358,12 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
 
   func deviceBrowserDidSuspendOperations(_ browser: ICDeviceBrowser) {
     cameraMain { if self.browser === browser { self.emit("log", ["message": "iOS 已暂停外接相机通信"]) } }
+  }
+
+  func deviceBrowserWillSuspendOperations(_ browser: ICDeviceBrowser) {
+    cameraMain {
+      if self.browser === browser { self.session?.stopCanonForSuspension() }
+    }
   }
 
   func deviceBrowserDidResumeOperations(_ browser: ICDeviceBrowser) {

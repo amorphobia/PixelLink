@@ -75,10 +75,11 @@ class CameraEvent {
 }
 
 class CameraException implements Exception {
-  const CameraException(this.code, this.message);
+  const CameraException(this.code, this.message, {this.cleanupRequired});
 
   final String code;
   final String message;
+  final bool? cleanupRequired;
 
   @override
   String toString() => message;

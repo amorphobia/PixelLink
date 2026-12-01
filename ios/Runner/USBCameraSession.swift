@@ -32,6 +32,8 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
     guard let self else { return }
     self.owner?.emit("log", ["session": self.token, "message": message])
   }
+  private var canon: CanonEOSTether?
+  private var restoringCanon = false
   var isReady: Bool { opened && complete && !ended }
 
   init(owner: USBCameraBrowser, entry: USBDeviceEntry, token: Int, scanner: ICDeviceBrowser?,
@@ -100,13 +102,26 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
     ended = true
     openDeadline?.cancel()
     catalogNotice?.cancel()
-    previews.cancel(error, endSession: true)
+    // Keep the ICC-in-flight marker until its actual callback while a tether
+    // experiment may still need the same transport for mode restoration.
+    previews.cancel(error, endSession: canon == nil)
     rows = nil
     files.removeAll()
     let reply = opening
     opening = nil
     reply?(error)
-    if close {
+    if close, let canon {
+      restoringCanon = true
+      canon.stopForRelease { [weak self] restored in
+        guard let self, !self.retired else { return }
+        if !restored { self.owner?.releaseLog(self, "关闭 USB 会话前未能确认全部 EOS 模式复原") }
+        canon.detach()
+        self.canon = nil
+        self.previews.cancel(error, endSession: true)
+        self.restoringCanon = false
+        self.awaitClose()
+      }
+    } else if close {
       awaitClose()
     } else if reason == "removed" {
       removed()
@@ -121,7 +136,7 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   /// about the camera. Keep the reservation on that camera until a real
   /// callback, observed no-session state, or physical removal resolves it.
   private func awaitClose() {
-    guard !retired else { return }
+    guard !retired, !restoringCanon else { return }
     if releaseUnconfirmed, !openPending, !entry.camera.hasOpenSession {
       settle("notOpen", note: "ImageCaptureCore 当前报告没有已开会话，未收到成功关闭回执")
       return
@@ -177,6 +192,8 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
     closeDeadline = nil
     if outcome != nil {
       retired = true
+      canon?.detach()
+      canon = nil
       closeOperation = nil
       if entry.camera.delegate === self { entry.camera.delegate = nil }
     } else {
@@ -192,6 +209,22 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   func cancelPreviews() {
     previews.cancel(cameraError("cancelled", "已取消本次 USB 预览"), endSession: false)
   }
+
+  func startCanon(_ id: Int, result: @escaping FlutterResult) {
+    cancelPreviews()
+    if canon == nil {
+      canon = CanonEOSTether(session: self) { [weak self] in self?.previews.hasOutstandingRead ?? true }
+    }
+    canon?.start(id, result: result)
+  }
+
+  func stopCanon(_ id: Int, result: @escaping FlutterResult) {
+    guard let canon else { result(cameraError("stale", "没有当前 Canon 实验")); return }
+    cancelPreviews()
+    canon.stop(id, result: result)
+  }
+
+  func stopCanonForSuspension() { canon?.suspend() }
 
   func list(_ result: FlutterResult) {
     if let rows { result(rows); return }
@@ -255,6 +288,9 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   }
 
   func preview(id: String, thumbnail: Bool, result: @escaping FlutterResult) {
+    guard canon?.canPreview != false else {
+      result(cameraError("busy", "EOS 命令正在占用 USB，请稍后读取预览")); return
+    }
     guard let file = files[id] else { result(cameraError("previewUnavailable", "照片已移除，请刷新目录")); return }
     previews.request(file, thumbnail: thumbnail, result: result)
   }
@@ -334,11 +370,15 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
     cameraMain { self.catalogChanged() }
   }
-  // Block-based preview requests receive their own results. No raw PTP
-  // commands or control authorization are issued by this browsing session.
+  // Block-based preview and PTP requests receive their own results.
   func cameraDevice(_ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?,
                     for item: ICCameraItem, error: Error?) {}
   func cameraDevice(_ camera: ICCameraDevice, didReceiveMetadata metadata: [AnyHashable: Any]?,
                     for item: ICCameraItem, error: Error?) {}
-  func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {}
+  func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {
+    guard eventData.count == 16 else { return }
+    cameraMain {
+      if self.isReady, camera === self.entry.camera { self.canon?.standardEvent(eventData) }
+    }
+  }
 }

@@ -11,3 +11,11 @@ NS_INLINE BOOL PLIsUSBCamera(ICDevice *device) {
 NS_INLINE NSDictionary<ICCameraItemThumbnailOption, id> *PLThumbnailOptions(NSInteger pixels) {
   return @{ICImageSourceThumbnailMaxPixelSize: @(pixels)};
 }
+
+NS_INLINE BOOL PLCanSendPTP(ICCameraDevice *camera) {
+  return [camera.capabilities containsObject:ICCameraDeviceCanAcceptPTPCommands];
+}
+
+NS_INLINE BOOL PLCanUseBodyShutter(ICCameraDevice *camera) {
+  return [camera.capabilities containsObject:ICCameraDeviceCanTakePictureUsingShutterReleaseOnCamera];
+}

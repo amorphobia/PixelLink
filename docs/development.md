@@ -22,9 +22,11 @@ GPX 的时间需要显式时区。先匹配已有定位点，仅当同一段内�
 
 ## iOS 真机验证顺序
 
-Kiss X5（USB `04a9:3218`）已在 iPhone 上完成两次打开会话和列目录，也能看到卡上已有照片。构建 2 在用户手动断开后仍出现机身 `busy`，拔线可恢复。该版日志未记录预览请求结束和系统关闭会话的回调，无法由日志划定相机被占用的时间。构建 3 的对照步骤见 [README](../README.md#如果机身显示-busy)。
+Kiss X5（USB `04a9:3218`）在构建 3 上先接线再开机可发现，反向顺序在此次测试中未发现。启动发现时列表为空，两次设备接入通知分别在启动约 9 秒和 14 秒后到达。这个间隔包含用户操作时间。初始设备数量只代表当时的快照。
 
-Canon 的 EOS Utility 2 手册第 58 页给出了在电脑端打开拍摄窗口后按机身快门的操作。该流程使用 Canon 的联机拍摄模式。PixelLink 当前通过 iOS ImageCaptureCore 打开内容浏览会话，关闭回调能确认该会话的结果。机身结束 USB 通信、恢复快门的时机需要分别实测。[Canon EOS Utility 2 手册](https://gdlp01.c-wss.com/gds/0/0300014680/01/eu-2-14-00-w-im-en.pdf#page=59) · [Apple 关闭设备会话](https://developer.apple.com/documentation/imagecapturecore/icdevice/requestclosesession(options:completion:))
+两次均读到 4 个文件，每次按需请求 1 张预览，均成功返回。手动结束读卡后，ImageCaptureCore 在约 19 毫秒和 22 毫秒后确认关闭会话，随后设备发现停止。机身仍显示 `busy`，实际拔线后恢复快门。这组结果把后续机身快门验证指向 Canon 联机拍摄模式。读卡操作步骤见 [README](../README.md#如果机身显示-busy)。
+
+Canon 的 EOS Utility 2 手册第 58 页给出了在电脑端打开拍摄窗口后按机身快门的操作。构建 4 在同一个 iOS 设备会话内显式请求控制权限，查询支持的 PTP 操作，然后开启 EOS Remote Mode 和 Event Mode，通过 GetEvent 读取机身状态和对象通知。收到卡目标前，页面保持准备状态。相机报告仅向主机传输、未确认卡目标或拒绝必需命令时，实验会尝试撤销本次模式变更并报告结果。此版保留相机报告的拍摄存储目标。事件通知和新出现的 ICC 文件分别计数，退出实验后可继续读卡。对照使用同一机身连续拍两张、保持插线，观察实际快门及新文件名。[Canon EOS Utility 2 手册](https://gdlp01.c-wss.com/gds/0/0300014680/01/eu-2-14-00-w-im-en.pdf#page=59) · [Apple PTP 命令接口](https://developer.apple.com/documentation/imagecapturecore/iccameradevice/requestsendptpcommand(_:outdata:completion:)) · [libgphoto2 的 Canon EOS 准备流程](https://github.com/gphoto/libgphoto2/blob/v2.5.34/camlibs/ptp2/config.c)
 
 1. **本次验证授权与发现。** 使用个人签名安装应用，记录 iPhone、iOS、相机固件、线材、转接器及供电条件。先在未插线时开始检测，再插入相机。另试一次先接相机后开始检测。记录系统用途提示、允许或拒绝后的状态。若系统拒绝，记录可导出的错误，再判断是否与转接器、系统版本或个人签名有关。[Apple ImageCaptureCore](https://developer.apple.com/documentation/imagecapturecore)
 2. **本次验证会话、目录与重连。** 选择真实机身，核对系统报告的型号和相机卡上的 JPEG、CR2。记录从选择到显示完整目录的大致时间。分别在读卡中和目录就绪后拔线，再插回相机，检查是否清掉旧会话并重新枚举。用另一台设备或手动停止监听时，确认应用不会误接。USB 枚举与打开会话属于不同步骤，完整目录由 ImageCaptureCore 的目录就绪回调确认。[Apple 目录就绪回调](https://developer.apple.com/documentation/imagecapturecore/iccameradevicedelegate/devicedidbecomeready(withcompletecontentcatalog:))

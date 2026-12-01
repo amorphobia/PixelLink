@@ -54,6 +54,7 @@ class _PixelLinkAppState extends State<PixelLinkApp>
         _changingSource ||
         _workspace.importing ||
         _workspace.disconnecting ||
+        _workspace.hasTetherOperation ||
         usb == _workspace.isUsb) {
       return;
     }
@@ -85,6 +86,11 @@ class _PixelLinkAppState extends State<PixelLinkApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
     _workspace.setForeground(_foreground);
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(_workspace.stopBodyShutterExperiment(background: true));
+    }
     _updateLivePermission();
   }
 
@@ -238,7 +244,8 @@ class _PixelLinkAppState extends State<PixelLinkApp>
                                     onSwitchSource:
                                         _changingSource ||
                                             _workspace.importing ||
-                                            _workspace.disconnecting
+                                            _workspace.disconnecting ||
+                                            _workspace.hasTetherOperation
                                         ? null
                                         : _switchSource,
                                   ),

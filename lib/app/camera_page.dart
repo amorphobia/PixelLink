@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import '../camera/camera.dart';
+import 'body_shutter_panel.dart';
 import 'photo_view.dart';
 import 'usb_session_panel.dart';
 import 'workspace.dart';
@@ -88,6 +89,11 @@ class CameraPage extends StatelessWidget {
             ],
           ),
         const SizedBox(height: 18),
+        if (workspace.usb?.canStartCanonTether == true ||
+            workspace.hasTetherOperation) ...[
+          BodyShutterPanel(workspace: workspace),
+          const SizedBox(height: 16),
+        ],
         if (workspace.isUsb && workspace.latest == null)
           controls
         else

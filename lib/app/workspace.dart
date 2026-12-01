@@ -34,6 +34,9 @@ class Workspace extends ChangeNotifier {
   bool catalogLoaded = false;
   bool disconnecting = false;
   String? usbStopNotice;
+  String? tetherNotice;
+  bool _tetherRequested = false;
+  int _tetherAction = 0;
   Object? _usbPreviewOwner;
   bool _foreground = true;
   bool busy = false;
@@ -51,11 +54,25 @@ class Workspace extends ChangeNotifier {
   IosCameraBackend? get usb =>
       camera is IosCameraBackend ? camera as IosCameraBackend : null;
   bool get isUsb => usb != null;
+  CanonTetherPhase get _tetherPhase =>
+      usb?.canonTetherPhase ?? CanonTetherPhase.idle;
+  bool get hasTetherOperation => _tetherPhase != CanonTetherPhase.idle;
+  bool get canBeginTether =>
+      usb?.canStartCanonTether == true &&
+      !hasTetherOperation &&
+      _foreground &&
+      catalogLoaded &&
+      !catalogLoading &&
+      !busy &&
+      !disconnecting &&
+      !_closed;
   String get sourceLabel => isUsb ? 'iOS USB' : '模拟相机';
   bool get canDownload =>
       camera.device?.capabilities.contains(CameraCapability.download) ?? false;
   bool get canPreview =>
       !disconnecting &&
+      (_tetherPhase == CanonTetherPhase.idle ||
+          _tetherPhase == CanonTetherPhase.active) &&
       camera.device?.capabilities.contains(CameraCapability.preview) == true;
   MockCameraBackend? get simulator =>
       camera is MockCameraBackend ? camera as MockCameraBackend : null;
@@ -90,6 +107,7 @@ class Workspace extends ChangeNotifier {
     switch (event.kind) {
       case CameraEventKind.connected:
         if (isUsb) {
+          tetherNotice = null;
           _clearCatalog();
           error = null;
         }
@@ -103,6 +121,12 @@ class Workspace extends ChangeNotifier {
           photos = [photo, ...photos.where((p) => p.id != photo.id)];
         }
       case CameraEventKind.disconnected:
+        if (_tetherRequested && !disconnecting) {
+          tetherNotice = 'USB 会话已中断，本轮实验已停止观察。重新连接后需手动开始新的实验。';
+          log(tetherNotice!);
+        }
+        _tetherRequested = false;
+        ++_tetherAction;
         if (!disconnecting) {
           _commandId++;
           busy = false;
@@ -189,8 +213,57 @@ class Workspace extends ChangeNotifier {
   }
 
   void setForeground(bool value) {
+    if (_foreground == value) return;
     _foreground = value;
     if (!value) unawaited(cancelUsbPreview());
+    _refresh();
+  }
+
+  Future<void> startBodyShutterExperiment() async {
+    final backend = usb;
+    if (backend == null || !canBeginTether) return;
+    final action = ++_tetherAction;
+    _tetherRequested = true;
+    tetherNotice = null;
+    error = null;
+    try {
+      await backend.startCanonTether();
+    } catch (e) {
+      if (!_closed && action == _tetherAction) {
+        _tetherRequested = backend.canonTetherPhase != CanonTetherPhase.idle;
+        _report('机身快门实验准备失败 · $e');
+      }
+    } finally {
+      _refresh();
+    }
+  }
+
+  Future<void> stopBodyShutterExperiment({bool background = false}) async {
+    final backend = usb;
+    if (backend == null || _closed) return;
+    final phase = backend.canonTetherPhase;
+    if (phase == CanonTetherPhase.idle || phase == CanonTetherPhase.stopping) {
+      return;
+    }
+    if (background && phase == CanonTetherPhase.cleanupFailed) return;
+    final action = ++_tetherAction;
+    error = null;
+    try {
+      await backend.stopCanonTether();
+      if (!_closed && action == _tetherAction) {
+        _tetherRequested = false;
+        tetherNotice = background
+            ? '应用进入后台，本轮实验已结束。'
+            : phase == CanonTetherPhase.starting
+            ? '已取消实验准备。'
+            : '本轮实验已结束，可保持连接继续读卡。';
+        log(tetherNotice!);
+      }
+    } catch (e) {
+      if (!_closed && action == _tetherAction) _report('结束机身快门实验失败 · $e');
+    } finally {
+      _refresh();
+    }
   }
 
   Future<void> _command(Future<void> Function() action) async {
@@ -214,6 +287,7 @@ class Workspace extends ChangeNotifier {
   Future<void> connect() => _command(() async {
     if (usb case final backend?) {
       usbStopNotice = null;
+      tetherNotice = null;
       await backend.startMonitoring();
       return;
     }
