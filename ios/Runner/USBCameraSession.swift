@@ -27,6 +27,7 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   private var catalogNotice: DispatchWorkItem?
   private var rows: [[String: Any]]?
   private var files: [String: ICCameraFile] = [:]
+  private let catalogIDs = CameraCatalogIDs()
   private let dates = ISO8601DateFormatter()
   private lazy var previews = CameraPreviews { [weak self] message in
     guard let self else { return }
@@ -233,9 +234,9 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
     let flat = camera.mediaFiles ?? []
     let limit = 100_000
     var visited = Set<ObjectIdentifier>()
-    var records: [(date: Date, name: String, info: [String: Any])] = []
+    var records: [(date: Date, name: String, file: ICCameraFile, info: [String: Any])] = []
     var indexed: [String: ICCameraFile] = [:]
-    let previous = Dictionary(uniqueKeysWithValues: files.map { (ObjectIdentifier($0.value), $0.key) })
+    let usesCanonHandles = camera.usbVendorID == 0x04a9 && camera.usbProductID == 0x3218
     let tooLarge = cameraError("catalogTooLarge", "存储卡目录超过单次读取上限（100000 项）")
     guard roots.count <= limit, flat.count <= limit else { result(tooLarge); return }
     // Some cameras expose only a flat list. Walk both views and sidecar pairs,
@@ -253,10 +254,8 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
         if let name = file.originalFilename ?? file.name, name.utf8.count <= 512, !name.isEmpty {
           let ext = (name as NSString).pathExtension.lowercased()
           if ext == "jpg" || ext == "jpeg" || ext == "cr2" {
-            let id = previous[key] ?? UUID().uuidString
-            indexed[id] = file
             let date = file.fileCreationDate ?? file.creationDate
-            var row: [String: Any] = ["id": id, "name": name, "format": ext == "cr2" ? "cr2" : "jpeg",
+            var row: [String: Any] = ["name": name, "format": ext == "cr2" ? "cr2" : "jpeg",
                                       "byteLength": max(file.fileSize, 0)]
             if let date { row["cameraFileDate"] = dates.string(from: date) }
             // Only a real DateTimeOriginal supplies camera wall-clock components.
@@ -266,7 +265,7 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
                time.range(of: #"^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$"#, options: .regularExpression) != nil {
               row["capturedAt"] = time.prefix(10).replacingOccurrences(of: ":", with: "-") + "T" + String(time.suffix(8))
             }
-            records.append((date ?? .distantPast, name, row))
+            records.append((date ?? .distantPast, name, file, row))
           }
         }
       } else {
@@ -274,6 +273,14 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
       }
       guard children.count <= limit, pending.count + children.count <= 3 * limit else { result(tooLarge); return }
       pending.append(contentsOf: children)
+    }
+    let ids = catalogIDs.assign(records.map { row in
+      CameraCatalogIDs.Item(object: ObjectIdentifier(row.file), handle: usesCanonHandles ? row.file.ptpObjectHandle : 0,
+                            parentHandle: usesCanonHandles ? (row.file.parentFolder?.ptpObjectHandle ?? 0) : 0, name: row.name)
+    })
+    for (index, id) in ids.enumerated() {
+      indexed[id] = records[index].file
+      records[index].info["id"] = id
     }
     records.sort {
       if $0.date != $1.date { return $0.date > $1.date }
