@@ -89,7 +89,7 @@ class _PixelLinkAppState extends State<PixelLinkApp>
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      unawaited(_workspace.stopBodyShutterExperiment(background: true));
+      unawaited(_workspace.suspendBodyShutter());
     }
     _updateLivePermission();
   }

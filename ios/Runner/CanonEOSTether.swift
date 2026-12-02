@@ -1,13 +1,13 @@
 import Flutter
 import ImageCaptureCore
 
-/// An explicit experiment for the 600D family. All state and all ICC calls
+/// User-initiated tethered shooting for the 600D family. All state and ICC calls
 /// run on the platform (main) thread. The command surface is deliberately
 /// closed: no property write, remote release, EVF, or host transfer command.
 final class CanonEOSTether {
   private enum Operation: UInt16 {
     case deviceInfo = 0x1001, remote = 0x9114, eventMode = 0x9115, getEvent = 0x9116
-    case requestProperty = 0x9127
+    case objectInfo = 0x1008, thumb = 0x100a, requestProperty = 0x9127
   }
   private struct Failure: Error {
     let code: String
@@ -30,6 +30,21 @@ final class CanonEOSTether {
     }
   }
 
+  private final class ObjectProbe {
+    let handle: UInt32
+    var attempts = 0
+    init(_ handle: UInt32) { self.handle = handle }
+  }
+
+  private final class ObjectPreview {
+    let handle: UInt32
+    let result: FlutterResult
+    init(_ handle: UInt32, _ result: @escaping FlutterResult) {
+      self.handle = handle
+      self.result = result
+    }
+  }
+
   private weak var session: USBCameraSession?
   private let thumbnailInFlight: () -> Bool
   private var attached = true
@@ -46,13 +61,23 @@ final class CanonEOSTether {
   private var permission: Pending<Bool>?
   private var command: Pending<Data>?
   private var transaction: UInt32 = 0
-  private var seen = Set<UInt32>()
+  // False entries belong to the initial camera backlog. Only true entries
+  // may gain a catalog row if richer metadata arrives on the other channel.
+  private var seen: [UInt32: Bool] = [:]
+  private var supported = Set<UInt16>()
+  private var confirmed: [UInt32: [String: CanonCameraObject]] = [:]
+  private var confirmedCount = 0
+  private var probes: [UInt32: ObjectProbe] = [:]
+  private var probeQueue: [ObjectProbe] = []
+  private var previewRequest: ObjectPreview?
+  private let previewDecoder = DispatchQueue(label: "pixellink.eos.thumbnail", qos: .userInitiated)
   private var destination: UInt32?
   private var allowed: [UInt32]?
   private var eventLimitReached = false
+  private var reportedProbeLimit = false
   private var automaticRecoveryAttempted = false
   private var needsRestore: Bool { remoteMayBeOn || eventsMayBeOn }
-  var canPreview: Bool { command == nil && (experiment == nil || (active && !stopRequested)) }
+  var canPreview: Bool { command == nil && previewRequest == nil && (experiment == nil || (active && !stopRequested)) }
 
   init(session: USBCameraSession, thumbnailInFlight: @escaping () -> Bool) {
     self.session = session
@@ -65,13 +90,13 @@ final class CanonEOSTether {
     }
     let camera = session.entry.camera
     guard camera.usbVendorID == 0x04a9, camera.usbProductID == 0x3218 else {
-      result(Failure("unsupported", "实验仅面向 Canon EOS 600D / Kiss X5 / Rebel T3i").platform(cleanup: false)); return
+      result(Failure("unsupported", "联机拍摄支持 Canon EOS 600D / Kiss X5 / Rebel T3i").platform(cleanup: false)); return
     }
-    guard experiment == nil, !running, command == nil, !needsRestore, !thumbnailInFlight() else {
-      result(Failure("busy", "请等当前 USB 读取或实验清理完成").platform(cleanup: needsRestore)); return
+    guard experiment == nil, !running, command == nil, !needsRestore, previewRequest == nil, !thumbnailInFlight() else {
+      result(Failure("busy", "请等当前 USB 读取或机身模式复原完成").platform(cleanup: needsRestore)); return
     }
     guard id > (lastStopped ?? 0) else {
-      result(Failure("stale", "联机实验编号已过期").platform(cleanup: false)); return
+      result(Failure("stale", "联机拍摄会话编号已过期").platform(cleanup: false)); return
     }
     experiment = id
     opening = result
@@ -81,19 +106,21 @@ final class CanonEOSTether {
     destination = nil
     allowed = nil
     eventLimitReached = false
+    reportedProbeLimit = false
     automaticRecoveryAttempted = false
     seen.removeAll()
-    log("开始机身快门联机实验，检查独立控制授权")
+    log("准备联机拍摄，检查相机控制授权")
     Task { @MainActor in await self.run() }
   }
 
   func stop(_ id: Int, result: @escaping FlutterResult) {
     if lastStopped == id { result(["state": "stopped"]); return }
     guard experiment == id else {
-      result(Failure("stale", "该联机实验已经失效").platform(cleanup: false)); return
+      result(Failure("stale", "该联机拍摄会话已经结束").platform(cleanup: false)); return
     }
     stops.append(result)
     stopRequested = true
+    cancelObjectPreview()
     permission?.finish(.failure(Failure("cancelled", "已取消等待相机控制授权")))
     permission = nil
     if !running { automaticRecoveryAttempted = false; beginRetry() }
@@ -113,7 +140,7 @@ final class CanonEOSTether {
       session.owner?.emit("canonTetherError", [
         "session": session.token, "experiment": id, "cleanupRequired": error != nil,
         "code": error?.code ?? "suspended",
-        "message": error?.message ?? "iOS 即将暂停 USB 通信，本次联机实验已结束",
+        "message": error?.message ?? "iOS 即将暂停 USB 通信，本次联机拍摄已结束",
       ])
     }
   }
@@ -125,6 +152,11 @@ final class CanonEOSTether {
     if needsRestore { log("会话结束，未取得全部 EOS 模式复原回执") }
     attached = false
     stopRequested = true
+    cancelObjectPreview()
+    probes.removeAll()
+    probeQueue.removeAll()
+    confirmed.removeAll()
+    confirmedCount = 0
     let lost = Failure("disconnected", "设备已移除或会话结束，无法继续验证机身模式")
     permission?.finish(.failure(lost))
     permission = nil
@@ -155,7 +187,7 @@ final class CanonEOSTether {
   private func log(_ message: String) { emit("log", ["message": message]) }
 
   private func checkIntent() throws {
-    guard attached, !stopRequested else { throw Failure("cancelled", "联机实验已请求停止") }
+    guard attached, !stopRequested else { throw Failure("cancelled", "已请求停止联机拍摄") }
   }
 
   @MainActor private func run() async {
@@ -172,6 +204,7 @@ final class CanonEOSTether {
       let operations: Set<UInt16>
       do { operations = try CanonEOSWire.deviceOperations(info) }
       catch { throw Failure("invalidResponse", "GetDeviceInfo 操作列表无效 · 数据 \(Self.bufferSummary(info))") }
+      supported = operations
       let required: [Operation] = [.remote, .eventMode, .getEvent]
       let missing = required.filter { !operations.contains($0.rawValue) }
       if !missing.isEmpty {
@@ -202,22 +235,23 @@ final class CanonEOSTether {
         try await Task.sleep(nanoseconds: 180_000_000)
       }
       try checkIntent()
-      guard let destination else { throw Failure("unverifiedCard", "相机未报告实际拍摄目标，停止实验") }
-      guard drained else { throw Failure("baselineBusy", "初始 EOS 对象事件仍在到达，未开始机身快门验证") }
+      guard let destination else { throw Failure("unverifiedCard", "相机未报告实际拍摄目标，联机拍摄已停止") }
+      guard drained else { throw Failure("baselineBusy", "初始 EOS 对象事件仍在到达，联机拍摄尚未开始") }
       try verifyCard()
       active = true
       let reply = opening
       opening = nil
-      log("EOS 模式已应答 · 相机报告存储卡目标 \(destination) · 尚需实际按机身快门核对")
+      log("EOS 联机拍摄已启动 · 存储卡目标 \(destination) · 等候机身快门")
       reply?(["state": "active"])
       var busySince: TimeInterval?
       while !stopRequested && attached {
         try await Task.sleep(nanoseconds: busySince == nil ? 850_000_000 : 1_800_000_000)
         if stopRequested || !attached { break }
-        if eventLimitReached { throw Failure("eventLimit", "本次实验对象数量超过上限") }
-        if thumbnailInFlight() { continue }
+        if eventLimitReached { throw Failure("eventLimit", "本次联机拍摄的对象数量超过上限") }
+        if thumbnailInFlight() || previewRequest != nil { continue }
         do {
           try inspect(try await readEvents(), publish: true)
+          await resolveMissingObjects()
           if busySince != nil { log("EOS 事件读取恢复"); busySince = nil }
         } catch let error as Failure where error.code == "busy" {
           // A body may briefly reject event reads during an exposure/card
@@ -228,7 +262,7 @@ final class CanonEOSTether {
         }
       }
     } catch {
-      issue = (error as? Failure) ?? Failure("invalidResponse", "EOS 返回的数据无效，无法继续验证")
+      issue = (error as? Failure) ?? Failure("invalidResponse", "EOS 返回的数据无效，无法继续联机拍摄")
     }
     if attached { await finish(issue: issue, wasActive: active, recoveryNotice: false) }
   }
@@ -268,11 +302,11 @@ final class CanonEOSTether {
     guard let destination else { return }
     guard destination == 1 || destination == 2 else {
       throw Failure("unverifiedCard", destination == 4
-        ? "相机报告仅主机存储（4），实验已中止，未改写目标"
-        : "相机存储目标 \(destination) 未验证为存储卡，实验已中止")
+        ? "相机报告仅主机存储（4），联机拍摄已停止"
+        : "相机存储目标 \(destination) 未确认为存储卡，联机拍摄已停止")
     }
     if let allowed, !allowed.isEmpty, !allowed.contains(destination) {
-      throw Failure("unverifiedCard", "相机报告的存储目标与允许值不一致，实验已中止")
+      throw Failure("unverifiedCard", "相机报告的存储目标与允许值不一致，联机拍摄已停止")
     }
   }
 
@@ -283,37 +317,208 @@ final class CanonEOSTether {
     }
     if let values = events.destinations { allowed = values }
     guard events.transferRequests == 0 else {
-      throw Failure("hostTransfer", "相机请求向主机传送影像，实验已中止，未接收传输")
+      throw Failure("hostTransfer", "相机请求向主机传送影像，联机拍摄已停止")
     }
     try verifyCard()
     var count = 0
-    for object in events.addedObjects where object.handle != 0 {
-      if noteObject(object.handle, name: object.name, source: "eos", publish: publish) { count += 1 }
+    for change in events.objectChanges {
+      switch change {
+      case .added(let object):
+        if noteObject(object.handle, metadata: object, source: "eos", publish: publish) { count += 1 }
+      case .removed(let handle):
+        removeObject(handle)
+      }
     }
-    guard !eventLimitReached else { throw Failure("eventLimit", "本次实验对象数量超过上限") }
+    guard !eventLimitReached else { throw Failure("eventLimit", "本次联机拍摄的对象数量超过上限") }
     if count > 0 {
-      log("EOS 报告 \(count) 个新增对象，等待目录及机身观察核对")
-      session?.catalogChanged()
+      log("EOS 报告 \(count) 个新增对象")
     }
   }
 
   func standardEvent(_ data: Data) {
-    guard attached, active, !stopRequested, let handle = CanonEOSWire.objectAddedHandle(data) else { return }
-    if noteObject(handle, name: nil, source: "ptp", publish: true) {
-      log("PTP 0x4002 报告新增对象，等待目录及机身观察核对")
-      session?.catalogChanged()
+    guard attached else { return }
+    if let handle = CanonEOSWire.objectRemovedHandle(data) { removeObject(handle); return }
+    guard active, !stopRequested, let handle = CanonEOSWire.objectAddedHandle(data) else { return }
+    if noteObject(handle, metadata: nil, source: "ptp", publish: true) {
+      log("PTP 0x4002 报告新增对象")
     }
   }
 
-  private func noteObject(_ handle: UInt32, name: String?, source: String, publish: Bool) -> Bool {
-    guard !seen.contains(handle) else { return false }
-    guard seen.count < 100_000 else { eventLimitReached = true; return false }
-    seen.insert(handle)
-    guard publish, !stopRequested else { return false }
-    var event: [String: Any] = ["handle": Int64(handle), "source": source]
-    if let name { event["name"] = name }
-    emit("canonObjectAdded", event)
-    return true
+  private func noteObject(_ handle: UInt32, metadata: CanonCameraObject?, source: String, publish: Bool) -> Bool {
+    let first = seen[handle] == nil
+    if first {
+      guard seen.count < 100_000 else { eventLimitReached = true; return false }
+      seen[handle] = publish && !stopRequested
+    }
+    guard seen[handle] == true, active, !stopRequested else { return false }
+    if first {
+      session?.noteCanonHandle(handle)
+      var event: [String: Any] = ["handle": Int64(handle), "source": source]
+      if let name = metadata?.name { event["name"] = name }
+      emit("canonObjectAdded", event)
+    }
+    if let object = metadata, recordPhoto(object) {
+      discardProbe(handle)
+      return first
+    }
+    if first {
+      guard supported.contains(Operation.objectInfo.rawValue) else {
+        log(String(format: "对象 0x%X 无完整文件信息，相机未报告支持 GetObjectInfo", handle))
+        if confirmed[handle] == nil { session?.catalogChanged() }
+        return first
+      }
+      if probes.count < 256 {
+        let probe = ObjectProbe(handle)
+        probes[handle] = probe
+        probeQueue.append(probe)
+      } else if !reportedProbeLimit {
+        reportedProbeLimit = true
+        log("待核对的相机对象已达上限，保留对象通知")
+        session?.catalogChanged()
+      }
+    }
+    return first
+  }
+
+  /// Multiple file names can legitimately share one Canon handle. Keep each
+  /// row, but a standard GetThumb request could not identify which one it read.
+  private func recordPhoto(_ object: CanonCameraObject, fullInfo: Bool = false) -> Bool {
+    guard let name = object.name, object.photoFormat != nil else { return false }
+    let handle = object.handle
+    let key = name.lowercased()
+    let old = confirmed[handle]?[key]
+    if old == nil {
+      guard confirmedCount < 100_000 else { return false }
+      confirmedCount += 1
+    }
+    if old == nil || (old?.byteLength == nil && object.byteLength != nil) ||
+        (fullInfo && (object.byteLength != nil || old?.byteLength == nil)) {
+      confirmed[handle, default: [:]][key] = object
+      session?.recordCanonPhoto(object)
+    }
+    if let request = previewRequest, request.handle == handle, (confirmed[handle]?.count ?? 0) > 1 {
+      finishPreview(request, cameraError("previewUnavailable", "多个文件共用相机句柄，无法单独取得此文件的缩略图"))
+    }
+    return confirmed[handle]?[key]?.byteLength != nil
+  }
+
+  private func discardProbe(_ handle: UInt32) {
+    guard let pending = probes.removeValue(forKey: handle) else { return }
+    probeQueue.removeAll { $0 === pending }
+  }
+
+  private func removeObject(_ handle: UInt32) {
+    let observed = seen.removeValue(forKey: handle)
+    let oldPhotos = confirmed.removeValue(forKey: handle)
+    confirmedCount -= oldPhotos?.count ?? 0
+    discardProbe(handle)
+    if previewRequest?.handle == handle { cancelObjectPreview() }
+    if observed == true || oldPhotos != nil { session?.removeCanonHandle(handle) }
+  }
+
+  // Run at most four probes per poll, after collecting the latest EOS events.
+  // A transient error while the camera is writing a file is retried on a later
+  // poll. A missing object never terminates shooting or creates a file row.
+  @MainActor private func resolveMissingObjects() async {
+    for probe in Array(probeQueue.prefix(4)) {
+      guard attached, active, !stopRequested, previewRequest == nil,
+            !thumbnailInFlight(), command == nil else { return }
+      guard probes[probe.handle] === probe, probeQueue.first === probe else { continue }
+      probeQueue.removeFirst()
+      probe.attempts += 1
+      do {
+        let data = try await send(.objectInfo, [probe.handle])
+        guard attached, active, !stopRequested, probes[probe.handle] === probe else { continue }
+        let object = try CanonEOSWire.objectInfo(data, handle: probe.handle)
+        if object.photoFormat != nil, object.name != nil {
+          _ = recordPhoto(object, fullInfo: true)
+        } else {
+          if probe.attempts < 3, object.mayAcquirePhotoName {
+            // A newly created card entry can still be missing its filename
+            // even though GetObjectInfo already returns PTP_OK.
+            probeQueue.append(probe)
+            continue
+          }
+          let reason = object.name == nil ? "缺少有效文件名" : "文件类型与 JPEG/CR2 不匹配"
+          log(String(format: "对象 0x%X 的 GetObjectInfo（第 %d 次）· 格式 0x%04X · ",
+                     probe.handle, probe.attempts, object.formatCode) + reason)
+          if object.mayAcquirePhotoName, confirmed[probe.handle] == nil { session?.catalogChanged() }
+        }
+        probes.removeValue(forKey: probe.handle)
+      } catch {
+        guard attached, active, !stopRequested, probes[probe.handle] === probe else { continue }
+        if let failure = error as? Failure,
+           ["busy", "ptpRejected", "ptpError"].contains(failure.code), probe.attempts < 3 {
+          probeQueue.append(probe)
+        } else {
+          probes.removeValue(forKey: probe.handle)
+          let reason = (error as? Failure)?.message ?? "相机返回的对象信息无效"
+          log(String(format: "对象 0x%X 未取得完整元数据 · ", probe.handle) + reason)
+          if confirmed[probe.handle] == nil { session?.catalogChanged() }
+        }
+      }
+    }
+  }
+
+  func previewObject(_ handle: UInt32, result: @escaping FlutterResult) {
+    guard attached, session?.isReady == true, let files = confirmed[handle] else {
+      result(cameraError("previewUnavailable", "该相机照片已移除或会话已结束")); return
+    }
+    guard files.count == 1, let object = files.values.first else {
+      result(cameraError("previewUnavailable", "多个文件共用相机句柄，无法单独取得此文件的缩略图")); return
+    }
+    guard supported.contains(Operation.thumb.rawValue), (object.thumbByteLength ?? 0) <= 4 * 1024 * 1024 else {
+      result(cameraError("previewUnavailable", "相机未提供可读取的标准缩略图")); return
+    }
+    guard previewRequest == nil, experiment == nil || (active && !stopRequested) else {
+      result(cameraError("busy", "请等当前 USB 操作完成后再读取缩略图")); return
+    }
+    let request = ObjectPreview(handle, result)
+    previewRequest = request
+    Task { @MainActor in await self.readThumbnail(request) }
+  }
+
+  private func finishPreview(_ request: ObjectPreview, _ value: Any) {
+    guard previewRequest === request else { return }
+    previewRequest = nil
+    request.result(value)
+  }
+
+  func cancelObjectPreview() {
+    if let request = previewRequest { finishPreview(request, cameraError("cancelled", "已取消本次 USB 缩略图读取")) }
+  }
+
+  @MainActor private func readThumbnail(_ request: ObjectPreview) async {
+    // Queue a tap behind an existing camera request. New polls and probes yield
+    // to it, and the physical USB slot stays occupied until ICC replies.
+    let deadline = ProcessInfo.processInfo.systemUptime + 6
+    while command != nil || thumbnailInFlight() {
+      guard previewRequest === request else { return }
+      if ProcessInfo.processInfo.systemUptime >= deadline {
+        finishPreview(request, cameraError("busy", "相机仍在处理其他请求，可稍后再试")); return
+      }
+      try? await Task.sleep(nanoseconds: 75_000_000)
+    }
+    guard previewRequest === request else { return }
+    guard attached, session?.isReady == true else {
+      finishPreview(request, cameraError("disconnected", "相机会话已结束")); return
+    }
+    do {
+      let data = try await send(.thumb, [request.handle])
+      guard previewRequest === request else { return }
+      let jpeg = try CanonEOSWire.thumbnailJPEG(data)
+      previewDecoder.async { [weak self, weak request] in
+        let output = autoreleasepool { CameraPreviews.jpegPreview(jpeg, pixels: 1600) }
+        cameraMain {
+          guard let self, let request, self.previewRequest === request else { return }
+          if let output { self.finishPreview(request, FlutterStandardTypedData(bytes: output)) }
+          else { self.finishPreview(request, cameraError("previewUnavailable", "相机缩略图无法解码")) }
+        }
+      }
+    } catch {
+      let reason = (error as? Failure)?.message ?? "相机未返回有效的 JPEG 缩略图"
+      finishPreview(request, cameraError("previewUnavailable", reason))
+    }
   }
 
   @MainActor private func send(_ op: Operation, _ parameters: [UInt32] = []) async throws -> Data {
@@ -343,7 +548,8 @@ final class CanonEOSTether {
             pending.finish(.failure(Failure("ptpError", "EOS \(label) · \(cameraErrorCode(error))")))
           } else {
             do {
-              guard payload.count <= 4 * 1024 * 1024 else { throw Failure("invalidResponse", "EOS 数据超出上限") }
+              let limit = op == .objectInfo ? 64 * 1024 : 4 * 1024 * 1024
+              guard payload.count <= limit else { throw Failure("invalidResponse", "EOS 数据超出上限") }
               let rc = try CanonEOSWire.response(reply, transaction: nil)
               if (try? CanonEOSWire.response(payload, transaction: nil)) != nil {
                 throw Failure("invalidResponse", "EOS \(label) 返回两份响应容器，数据不明确")
@@ -361,7 +567,7 @@ final class CanonEOSTether {
                 if op == .eventMode { self.eventsMayBeOn = false }
                 if op == .remote { self.remoteMayBeOn = false }
               }
-              if op != .getEvent { self.log("EOS \(label) 已应答 0x2001") }
+              if op != .getEvent && op != .objectInfo && op != .thumb { self.log("EOS \(label) 已应答 0x2001") }
               pending.finish(.success(payload))
             } catch {
               let details = "数据 \(Self.bufferSummary(payload))，回执 \(Self.bufferSummary(reply))"
@@ -396,12 +602,17 @@ final class CanonEOSTether {
   @MainActor private func finish(issue: Failure?, wasActive: Bool, recoveryNotice: Bool) async {
     active = false
     stopRequested = true
+    cancelObjectPreview()
+    probes.removeAll()
+    probeQueue.removeAll()
     var cleanupIssue: Error?
     // An active manual preview gets a short window to finish its un-cancellable
     // ICC call. No PTP mode write may race an outstanding image read.
     if needsRestore {
-      for _ in 0..<15 where attached && thumbnailInFlight() {
-        try? await Task.sleep(nanoseconds: 200_000_000)
+      let deadline = ProcessInfo.processInfo.systemUptime + 5.25
+      while attached, thumbnailInFlight() || command?.waiting == true,
+            ProcessInfo.processInfo.systemUptime < deadline {
+        try? await Task.sleep(nanoseconds: 100_000_000)
       }
     }
     if eventsMayBeOn {
@@ -420,7 +631,7 @@ final class CanonEOSTether {
     let cleanup = needsRestore
     let detail = (cleanupIssue as? Failure)?.message ?? "缺少 EOS 复原回执"
     let failed = Failure("cleanupFailed", "联机模式复原尚未确认 · \(detail)")
-    let initial = issue ?? Failure("cancelled", "已取消准备联机实验")
+    let initial = issue ?? Failure("cancelled", "已取消联机拍摄准备")
     if cleanup || issue != nil { log(cleanup ? failed.message : initial.message) }
     if (wasActive && issue != nil && waiters.isEmpty) || recoveryNotice {
       let runtime = cleanup ? failed : (issue ?? Failure("recovered", "已收到迟到回执，EOS 模式复原完成"))
@@ -428,7 +639,7 @@ final class CanonEOSTether {
     }
     running = false
     if !cleanup {
-      log("本次 EOS 实验已结束，无待确认的模式复原操作")
+      log("本次 EOS 联机拍摄已结束，模式复原已完成")
       lastStopped = experiment
       experiment = nil
     }

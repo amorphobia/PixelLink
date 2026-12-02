@@ -9,7 +9,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>PixelLink</string>
 	<key>NSCameraUsageDescription</key>
-	<string>PixelLink 通过 USB 读取相机目录和预览。你主动开始机身快门实验时，应用会请求控制相机，以切换 Canon 联机模式并监听拍摄事件。</string>
+	<string>PixelLink 通过 USB 读取照片目录和预览。选择兼容的 Canon 相机后，应用会请求相机控制权限，让你在保持连接时使用机身快门，并在手机上查看新照片。</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

@@ -34,6 +34,43 @@ enum CameraCatalogIDChecks {
     precondition(catalog.assign([]).isEmpty)
     let reappeared = catalog.assign([file(8, 10, "IMG_0001.JPG")])
     precondition(!second.contains(reappeared[0]))
-    print("USB catalog IDs passed replacement, collision and invalid handle fixtures")
+    checkTetheredCatalog()
+    print("USB catalog IDs and combined ICC/Canon shot catalog checks passed")
+  }
+
+  static func checkTetheredCatalog() {
+    let catalog = CanonCaptureCatalog()
+    func shot(_ number: Int, ext: String = "JPG") -> CanonCaptureCatalog.File {
+      .init(handle: UInt32(0x91900062 + number * 16), parent: 8,
+            name: "IMG_\(number).\(ext)", format: ext == "CR2" ? "cr2" : "jpeg", byteLength: nil)
+    }
+    for number in 0..<12 { catalog.note(shot(number).handle) }
+    precondition(catalog.merge([]).isEmpty)
+    // Metadata for the first exposure arrives late, after a two-object burst.
+    for i in Array(1..<12) + [0] { precondition(catalog.record(shot(i))) }
+    precondition(!catalog.record(shot(2)))
+    let eos = catalog.merge([])
+    precondition(eos.compactMap { $0.capture?.name } == (0..<12).reversed().map { shot($0).name })
+    precondition(Set(eos.map(\.id)).count == 12)
+
+    let newest = shot(11)
+    let icc = CanonCaptureCatalog.SystemFile(id: "icc-new", handle: newest.handle, parent: 8, name: newest.name)
+    let other = CanonCaptureCatalog.SystemFile(id: "other-folder", handle: newest.handle, parent: 9, name: newest.name)
+    let richer = catalog.merge([other, icc])
+    precondition(richer.count == 13 && richer.first?.id == eos.first?.id && richer.first?.index == 1)
+    precondition(richer.last?.id == other.id && richer.last?.capture == nil)
+    precondition(catalog.record(shot(11, ext: "CR2")))
+    precondition(catalog.merge([icc]).count == 13)
+    catalog.remove(newest.handle)
+    precondition(catalog.merge([]).count == 11 && !catalog.record(newest))
+
+    let nextSession = CanonCaptureCatalog()
+    precondition(nextSession.merge([]).isEmpty)
+    precondition(!nextSession.record(newest))
+    nextSession.note(icc.handle)
+    precondition(nextSession.record(newest))
+    let iccFirst = nextSession.merge([icc])
+    precondition(iccFirst.count == 1 && iccFirst[0].id == icc.id)
+    precondition(nextSession.merge([])[0].id == icc.id)
   }
 }

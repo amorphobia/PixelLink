@@ -40,6 +40,8 @@ class CameraDevice {
   final bool reconnectable;
   final int? vendorId;
   final int? productId;
+  bool get supportsCanonBodyShutter =>
+      !isMock && vendorId == 0x04a9 && productId == 0x3218;
 }
 
 class CameraPhoto {
@@ -50,6 +52,8 @@ class CameraPhoto {
     required this.capturedAt,
     required this.byteLength,
     this.cameraFileDate,
+    this.fromCanonObject = false,
+    this.byteLengthKnown = true,
   });
 
   /// Identifies a card object; a hardware backend may scope it to one session.
@@ -64,6 +68,10 @@ class CameraPhoto {
   /// The camera framework's file date, when available. This is not EXIF time.
   final DateTime? cameraFileDate;
   final int byteLength;
+  final bool byteLengthKnown;
+
+  /// The camera identified this file before ImageCaptureCore listed it.
+  final bool fromCanonObject;
 }
 
 class CameraEvent {

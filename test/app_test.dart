@@ -26,7 +26,7 @@ void main() {
         'model': 'USB test camera',
         'reconnectable': true,
         'vendorId': 0x04a9,
-        'productId': 0x3218,
+        'productId': 0x3219,
       };
       Map<String, Object> image(String name) => {
         'id': 'object-1',
@@ -101,10 +101,10 @@ void main() {
       expect(find.text('正在等待系统识别 USB 相机'), findsOneWidget);
       expect(find.text('刷新设备列表'), findsOneWidget);
       await plugEvent('deviceAdded');
-      expect(find.textContaining('04A9:3218'), findsOneWidget);
+      expect(find.textContaining('04A9:3219'), findsOneWidget);
       await tester.tap(find.text('USB test camera'));
       await tester.pumpAndSettle();
-      expect(find.text('最近的存储卡文件'), findsOneWidget);
+      expect(find.text('最近的相机文件'), findsOneWidget);
       expect(previewIds, isEmpty);
       expect(
         tester
@@ -177,7 +177,7 @@ void main() {
   );
 
   testWidgets(
-    'Kiss X5 experiment is opt-in and separates Canon notifications from card files',
+    'Selecting a Kiss X5 enables body shooting, keeps it across tabs, and previews new files on demand',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 1000);
       tester.view.devicePixelRatio = 1;
@@ -188,6 +188,7 @@ void main() {
       const device = {
         'id': 'test-x5',
         'model': 'Canon EOS Kiss X5',
+        'reconnectable': true,
         'vendorId': 0x04a9,
         'productId': 0x3218,
       };
@@ -199,6 +200,10 @@ void main() {
       };
       final card = [photo('EXISTING')];
       final methods = <String>[];
+      final previews = <String>[];
+      final jpeg = await tester.runAsync(
+        () => File('assets/camera/ridge_thumb.jpg').readAsBytes(),
+      );
       final activate = Completer<Map<String, Object>>();
       final messenger = tester.binding.defaultBinaryMessenger;
       var deny = true;
@@ -213,6 +218,8 @@ void main() {
           case 'connect':
             session = (call.arguments as Map)['session'] as int;
             return null;
+          case 'disconnect':
+            return {'outcome': 'closed', 'monitoringStopped': true};
           case 'listPhotos':
             return card;
           case 'startCanonTether':
@@ -228,6 +235,9 @@ void main() {
             return activate.future;
           case 'stopCanonTether':
             return {'state': 'stopped'};
+          case 'preview':
+            previews.add((call.arguments as Map)['photoId'] as String);
+            return jpeg;
           case 'stopMonitoring':
             return {'outcome': 'stopped', 'monitoringStopped': true};
           case 'dispose':
@@ -260,45 +270,47 @@ void main() {
       await tester.pumpWidget(PixelLinkApp(createUsb: IosCameraBackend.new));
       await tester.tap(find.text('检测 USB 相机'));
       await tester.pumpAndSettle();
-      expect(find.text('开始机身快门实验'), findsNothing);
+      expect(find.textContaining('将请求 iOS 相机控制权限'), findsOneWidget);
+      expect(methods, isNot(contains('startCanonTether')));
       await tester.tap(find.text('Canon EOS Kiss X5'));
       await tester.pumpAndSettle();
-      expect(find.text('开始机身快门实验'), findsOneWidget);
-      expect(methods, isNot(contains('startCanonTether')));
-      await tester.tap(find.text('开始机身快门实验'));
-      await tester.pumpAndSettle();
       expect(find.textContaining('iOS 未允许控制相机'), findsOneWidget);
+      await tester.tap(find.text('照片'));
+      await tester.pumpAndSettle();
+      expect(find.text('EXISTING.JPG'), findsOneWidget);
+      await tester.tap(find.text('重新读取目录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('相机'));
+      await tester.pumpAndSettle();
+      expect(methods.where((m) => m == 'startCanonTether'), hasLength(1));
 
-      await tester.tap(find.text('开始机身快门实验'));
+      await tester.tap(find.text('重试启用机身快门'));
       await tester.pump();
-      expect(find.text('取消实验准备'), findsOneWidget);
+      expect(find.textContaining('正在检查相机控制权限'), findsOneWidget);
       sendLifecycle(tester, AppLifecycleState.inactive);
       await tester.pump();
       expect(methods, isNot(contains('stopCanonTether')));
       sendLifecycle(tester, AppLifecycleState.resumed);
       activate.complete({'state': 'active'});
       await tester.pumpAndSettle();
-      expect(find.textContaining('当前存储目标为相机卡'), findsOneWidget);
-      expect(find.text('存储卡目录新增 · 0 个文件'), findsOneWidget);
+      expect(find.text('机身快门已就绪'), findsOneWidget);
+      expect(find.text('本次联机新增 · 0 个文件'), findsOneWidget);
       await send('canonObjectAdded', {'experiment': experiment, 'handle': 42});
-      expect(find.text('Canon 对象通知 · 1'), findsOneWidget);
-      expect(find.text('存储卡目录新增 · 0 个文件'), findsOneWidget);
+      expect(find.text('相机对象通知 · 1'), findsOneWidget);
+      expect(find.text('本次联机新增 · 0 个文件'), findsOneWidget);
       card.insert(0, photo('NEW'));
       await send('catalogChanged');
-      expect(find.text('存储卡目录新增 · 1 个文件'), findsOneWidget);
-      await send('canonObjectAdded', {'experiment': experiment, 'handle': 43});
-      expect(find.text('Canon 对象通知 · 2'), findsOneWidget);
-      expect(find.text('存储卡目录新增 · 1 个文件'), findsOneWidget);
-      card.insert(0, photo('NEXT', raw: true));
-      await send('catalogChanged');
-      expect(find.text('存储卡目录新增 · 2 个文件'), findsOneWidget);
-      expect(methods, isNot(contains('preview')));
-
-      await tester.tap(find.text('结束机身快门实验'));
-      await tester.pumpAndSettle();
-      expect(find.text('本轮实验已结束，可保持连接继续读卡。'), findsOneWidget);
+      expect(find.text('本次联机新增 · 1 个文件'), findsOneWidget);
+      expect(find.text('NEW.JPG'), findsOneWidget);
       await tester.tap(find.text('照片'));
       await tester.pumpAndSettle();
+      await send('canonObjectAdded', {'experiment': experiment, 'handle': 43});
+      card.insert(0, {
+        ...photo('NEXT', raw: true),
+        'fromCanonObject': true,
+        'byteLengthKnown': false,
+      });
+      await send('catalogChanged');
       final catalogReads = methods.where((m) => m == 'listPhotos').length;
       await tester.tap(find.text('重新读取目录'));
       await tester.pumpAndSettle();
@@ -308,12 +320,27 @@ void main() {
       );
       expect(find.text('NEW.JPG'), findsOneWidget);
       expect(find.text('NEXT.CR2'), findsOneWidget);
+      expect(
+        find.textContaining('相机对象信息（EOS/PTP） · CR2 · 大小未知'),
+        findsOneWidget,
+      );
       expect(methods.where((m) => m == 'connect'), hasLength(1));
       expect(methods, isNot(contains('disconnect')));
       await tester.tap(find.text('相机'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('开始机身快门实验'));
+      expect(find.text('本次联机新增 · 2 个文件'), findsOneWidget);
+      expect(find.text('相机对象通知 · 2'), findsOneWidget);
+      expect(find.text('NEXT.CR2'), findsOneWidget);
+      expect(find.text('相机对象信息（EOS/PTP）'), findsOneWidget);
+      expect(previews, isEmpty);
+      await tester.tap(find.text('查看这张照片的预览'));
       await tester.pumpAndSettle();
+      expect(previews, ['NEXT']);
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(methods, isNot(contains('stopCanonTether')));
+      expect(methods.where((m) => m == 'startCanonTether'), hasLength(2));
 
       sendLifecycle(tester, AppLifecycleState.inactive);
       await tester.pump();
@@ -333,16 +360,19 @@ void main() {
         null,
       );
       await tester.pumpAndSettle();
-      expect(methods.where((m) => m == 'stopCanonTether'), hasLength(2));
-      expect(find.text('应用进入后台，本轮实验已结束。'), findsOneWidget);
-      expect(find.text('开始机身快门实验'), findsOneWidget);
-      await tester.tap(find.text('开始机身快门实验'));
-      await tester.pumpAndSettle();
+      expect(methods.where((m) => m == 'stopCanonTether'), hasLength(1));
+      expect(methods.where((m) => m == 'startCanonTether'), hasLength(3));
+      expect(find.text('机身快门已就绪'), findsOneWidget);
       await send('deviceRemoved', {'device': device});
-      expect(find.textContaining('USB 会话已中断，本轮实验已停止观察'), findsOneWidget);
-      expect(find.text('开始机身快门实验'), findsNothing);
-      await tester.tap(find.text('停止 USB 检测'));
+      expect(find.textContaining('相机已离线，等待系统重新识别设备'), findsOneWidget);
+      await send('deviceAdded', {'device': device});
+      expect(find.text('机身快门已就绪'), findsOneWidget);
+      expect(methods.where((m) => m == 'startCanonTether'), hasLength(4));
+      await tester.tap(find.text('断开相机'));
       await tester.pumpAndSettle();
+      expect(methods.where((m) => m == 'disconnect'), hasLength(1));
+      expect(methods.where((m) => m == 'stopCanonTether'), hasLength(2));
+      expect(find.textContaining('系统已确认关闭'), findsOneWidget);
     },
   );
 
@@ -388,10 +418,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Catalog camera'));
       await tester.pumpAndSettle();
-      expect(find.text('机身快门实验'), findsNothing);
+      expect(find.text('机身快门'), findsNothing);
       await tester.tap(find.text('断开相机'));
       await tester.pump();
-      expect(find.text('正在关闭读卡会话并停止 USB 检测'), findsOneWidget);
+      expect(find.text('正在关闭相机会话并停止 USB 检测'), findsOneWidget);
       expect(find.textContaining('系统已确认关闭'), findsNothing);
       closing.completeError(
         PlatformException(code: 'closeTimeout', message: '读卡会话仍待确认'),

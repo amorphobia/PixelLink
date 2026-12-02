@@ -295,7 +295,7 @@ void main() {
   );
 
   test(
-    'Canon object evidence is distinct from actual new ICC catalog files',
+    'Canon notifications and confirmed photo records are counted independently',
     () async {
       var rows = [file];
       final messages = <String>[];
@@ -337,17 +337,27 @@ void main() {
       expect(camera.canonNewPhotos, isEmpty);
       rows = [
         file,
-        {...file, 'id': '5', 'name': 'IMG_0043.CR2'},
+        {
+          ...file,
+          'id': '5',
+          'name': 'IMG_0043.CR2',
+          'fromCanonObject': true,
+          'byteLengthKnown': false,
+          'byteLength': 0,
+        },
       ];
       await camera.listPhotos();
       await camera.listPhotos();
       expect(camera.canonNewPhotos.single.name, 'IMG_0043.CR2');
+      expect(camera.canonNewPhotos.single.fromCanonObject, isTrue);
+      expect(camera.canonNewPhotos.single.byteLengthKnown, isFalse);
       await notify({...event, 'handle': 35, 'source': 'ptp'});
       expect(camera.canonObjectEvents, 2);
       expect(messages, contains('收到标准 PTP 对象通知 #2 · 句柄 0x23'));
       expect(camera.canonNewPhotos, hasLength(1));
       rows = [
-        ...rows,
+        file,
+        {...file, 'id': '5', 'name': 'IMG_0043.CR2'},
         {...file, 'id': '6', 'name': 'IMG_0044.CR2'},
       ];
       await notify({'type': 'catalogChanged', 'session': latestSession()});
@@ -356,6 +366,8 @@ void main() {
         'IMG_0043.CR2',
         'IMG_0044.CR2',
       ]);
+      expect(camera.canonNewPhotos.first.fromCanonObject, isFalse);
+      expect(camera.canonNewPhotos.first.byteLengthKnown, isTrue);
       await camera.stopCanonTether();
       expect(camera.canonTetherPhase, CanonTetherPhase.idle);
       expect(camera.canonObjectEvents, 2);

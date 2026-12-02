@@ -27,6 +27,16 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   private var catalogNotice: DispatchWorkItem?
   private var rows: [[String: Any]]?
   private var files: [String: ICCameraFile] = [:]
+  private var canonHandles: [String: UInt32] = [:]
+  private let captures = CanonCaptureCatalog()
+  private struct SystemRecord {
+    let date: Date
+    let name: String
+    let file: ICCameraFile
+    var info: [String: Any]
+    var id = ""
+  }
+  private var systemRecords: [SystemRecord]?
   private let catalogIDs = CameraCatalogIDs()
   private let dates = ISO8601DateFormatter()
   private lazy var previews = CameraPreviews { [weak self] message in
@@ -107,6 +117,8 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
     // experiment may still need the same transport for mode restoration.
     previews.cancel(error, endSession: canon == nil)
     rows = nil
+    systemRecords = nil
+    canonHandles.removeAll()
     files.removeAll()
     let reply = opening
     opening = nil
@@ -208,6 +220,7 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   }
 
   func cancelPreviews() {
+    canon?.cancelObjectPreview()
     previews.cancel(cameraError("cancelled", "已取消本次 USB 预览"), endSession: false)
   }
 
@@ -220,22 +233,42 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   }
 
   func stopCanon(_ id: Int, result: @escaping FlutterResult) {
-    guard let canon else { result(cameraError("stale", "没有当前 Canon 实验")); return }
+    guard let canon else { result(cameraError("stale", "当前没有 Canon 联机拍摄会话")); return }
     cancelPreviews()
     canon.stop(id, result: result)
   }
 
   func stopCanonForSuspension() { canon?.suspend() }
 
+  func noteCanonHandle(_ handle: UInt32) {
+    if isReady { captures.note(handle) }
+  }
+
+  func recordCanonPhoto(_ object: CanonCameraObject) {
+    guard isReady, let name = object.name, let format = object.photoFormat else { return }
+    let file = CanonCaptureCatalog.File(handle: object.handle, parent: object.parentHandle, name: name,
+                                        format: format, byteLength: object.byteLength)
+    if captures.record(file) {
+      owner?.emit("log", ["session": token, "message": String(format: "已识别相机文件 %@ · 0x%08X", name, object.handle)])
+      scheduleCatalogNotice()
+    }
+  }
+
+  func removeCanonHandle(_ handle: UInt32) {
+    guard isReady else { return }
+    captures.remove(handle)
+    catalogChanged()
+  }
+
   func list(_ result: FlutterResult) {
     if let rows { result(rows); return }
+    if let systemRecords { merge(systemRecords, result: result); return }
     let camera = entry.camera
     let roots = camera.contents ?? []
     let flat = camera.mediaFiles ?? []
     let limit = 100_000
     var visited = Set<ObjectIdentifier>()
-    var records: [(date: Date, name: String, file: ICCameraFile, info: [String: Any])] = []
-    var indexed: [String: ICCameraFile] = [:]
+    var records: [SystemRecord] = []
     let usesCanonHandles = camera.usbVendorID == 0x04a9 && camera.usbProductID == 0x3218
     let tooLarge = cameraError("catalogTooLarge", "存储卡目录超过单次读取上限（100000 项）")
     guard roots.count <= limit, flat.count <= limit else { result(tooLarge); return }
@@ -265,7 +298,7 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
                time.range(of: #"^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$"#, options: .regularExpression) != nil {
               row["capturedAt"] = time.prefix(10).replacingOccurrences(of: ":", with: "-") + "T" + String(time.suffix(8))
             }
-            records.append((date ?? .distantPast, name, file, row))
+            records.append(SystemRecord(date: date ?? .distantPast, name: name, file: file, info: row))
           }
         }
       } else {
@@ -279,22 +312,54 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
                             parentHandle: usesCanonHandles ? (row.file.parentFolder?.ptpObjectHandle ?? 0) : 0, name: row.name)
     })
     for (index, id) in ids.enumerated() {
-      indexed[id] = records[index].file
-      records[index].info["id"] = id
+      records[index].id = id
     }
     records.sort {
       if $0.date != $1.date { return $0.date > $1.date }
       if $0.name != $1.name { return $0.name > $1.name }
-      return ($0.info["id"] as? String ?? "") < ($1.info["id"] as? String ?? "")
+      return $0.id < $1.id
     }
-    let snapshot = records.map(\.info)
+    systemRecords = records
+    merge(records, result: result)
+  }
+
+  private func merge(_ records: [SystemRecord], result: FlutterResult) {
+    let combined = captures.merge(records.map {
+      CanonCaptureCatalog.SystemFile(id: $0.id, handle: $0.file.ptpObjectHandle,
+                                     parent: $0.file.parentFolder?.ptpObjectHandle ?? 0, name: $0.name)
+    })
+    guard combined.count <= 100_000 else {
+      result(cameraError("catalogTooLarge", "照片目录超过 100000 项")); return
+    }
+    var indexed: [String: ICCameraFile] = [:]
+    var handles: [String: UInt32] = [:]
+    var snapshot: [[String: Any]] = []
+    for row in combined {
+      var info: [String: Any]
+      if let object = row.capture { handles[row.id] = object.handle }
+      if let index = row.index {
+        let record = records[index]
+        indexed[row.id] = record.file
+        info = record.info
+      } else if let object = row.capture {
+        info = ["name": object.name, "format": object.format, "byteLength": object.byteLength ?? 0,
+                "byteLengthKnown": object.byteLength != nil, "fromCanonObject": true]
+      } else { continue }
+      info["id"] = row.id
+      snapshot.append(info)
+    }
     files = indexed
+    canonHandles = handles
     rows = snapshot
-    owner?.emit("log", ["session": token, "message": "USB 目录就绪 · JPEG / CR2 共 \(snapshot.count) 项"])
+    owner?.emit("log", ["session": token, "message": "USB 目录 · iOS \(records.count) 项，联机识别 \(captures.count) 项，合并后 \(snapshot.count) 项"])
     result(snapshot)
   }
 
   func preview(id: String, thumbnail: Bool, result: @escaping FlutterResult) {
+    if files[id] == nil, let handle = canonHandles[id], let canon {
+      canon.previewObject(handle, result: result)
+      return
+    }
     guard canon?.canPreview != false else {
       result(cameraError("busy", "EOS 命令正在占用 USB，请稍后读取预览")); return
     }
@@ -303,6 +368,11 @@ final class USBCameraSession: NSObject, ICCameraDeviceDelegate {
   }
 
   func catalogChanged() {
+    systemRecords = nil
+    scheduleCatalogNotice()
+  }
+
+  private func scheduleCatalogNotice() {
     guard isReady else { return }
     rows = nil
     guard catalogNotice == nil else { return }

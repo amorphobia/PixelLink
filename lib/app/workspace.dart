@@ -35,7 +35,9 @@ class Workspace extends ChangeNotifier {
   bool disconnecting = false;
   String? usbStopNotice;
   String? tetherNotice;
-  bool _tetherRequested = false;
+  String? _selectedBodyId;
+  bool _setupPending = false;
+  bool _readOnlyAfterError = false;
   int _tetherAction = 0;
   Object? _usbPreviewOwner;
   bool _foreground = true;
@@ -57,15 +59,22 @@ class Workspace extends ChangeNotifier {
   CanonTetherPhase get _tetherPhase =>
       usb?.canonTetherPhase ?? CanonTetherPhase.idle;
   bool get hasTetherOperation => _tetherPhase != CanonTetherPhase.idle;
-  bool get canBeginTether =>
+  bool get _readyForSetup =>
       usb?.canStartCanonTether == true &&
-      !hasTetherOperation &&
+      camera.device?.id == _selectedBodyId &&
       _foreground &&
       catalogLoaded &&
       !catalogLoading &&
       !busy &&
       !disconnecting &&
       !_closed;
+  bool get bodyShutterNeedsRetry =>
+      _readOnlyAfterError || usb?.canonTetherError != null;
+  bool get canRetryBodyShutter =>
+      _readyForSetup &&
+      bodyShutterNeedsRetry &&
+      (_tetherPhase == CanonTetherPhase.idle ||
+          _tetherPhase == CanonTetherPhase.cleanupFailed);
   String get sourceLabel => isUsb ? 'iOS USB' : '模拟相机';
   bool get canDownload =>
       camera.device?.capabilities.contains(CameraCapability.download) ?? false;
@@ -108,6 +117,10 @@ class Workspace extends ChangeNotifier {
       case CameraEventKind.connected:
         if (isUsb) {
           tetherNotice = null;
+          _setupPending =
+              _selectedBodyId != null &&
+              camera.device?.id == _selectedBodyId &&
+              !_readOnlyAfterError;
           _clearCatalog();
           error = null;
         }
@@ -121,11 +134,11 @@ class Workspace extends ChangeNotifier {
           photos = [photo, ...photos.where((p) => p.id != photo.id)];
         }
       case CameraEventKind.disconnected:
-        if (_tetherRequested && !disconnecting) {
-          tetherNotice = 'USB 会话已中断，本轮实验已停止观察。重新连接后需手动开始新的实验。';
+        if (_selectedBodyId != null && !disconnecting) {
+          tetherNotice = '相机已离线，等待系统重新识别设备。';
           log(tetherNotice!);
         }
-        _tetherRequested = false;
+        _setupPending = false;
         ++_tetherAction;
         if (!disconnecting) {
           _commandId++;
@@ -135,6 +148,7 @@ class Workspace extends ChangeNotifier {
         _clearCatalog();
       case CameraEventKind.error:
         error = event.message;
+        if (usb?.canonTetherError != null) _readOnlyAfterError = true;
       default:
         break;
     }
@@ -167,13 +181,15 @@ class Workspace extends ChangeNotifier {
         photos = next;
         catalogLoaded = true;
         error = null;
-        log('相机目录 · ${next.length} 个文件');
+        final objects = next.where((photo) => photo.fromCanonObject).length;
+        log('相机文件 · 存储卡目录 ${next.length - objects} 个，EOS/PTP 对象信息 $objects 个');
       } while (_catalogChangedDuringRead);
     } catch (e) {
       if (!_closed && epoch == _catalogEpoch) _report('读取相机目录失败 · $e');
     } finally {
       if (epoch == _catalogEpoch) {
         catalogLoading = false;
+        unawaited(_enableBodyShutterIfPending());
         _refresh();
       }
     }
@@ -215,52 +231,71 @@ class Workspace extends ChangeNotifier {
   void setForeground(bool value) {
     if (_foreground == value) return;
     _foreground = value;
-    if (!value) unawaited(cancelUsbPreview());
+    if (value) {
+      unawaited(_enableBodyShutterIfPending());
+    } else {
+      unawaited(cancelUsbPreview());
+    }
     _refresh();
   }
 
-  Future<void> startBodyShutterExperiment() async {
+  Future<void> _enableBodyShutterIfPending() async {
     final backend = usb;
-    if (backend == null || !canBeginTether) return;
+    if (!_setupPending ||
+        !_readyForSetup ||
+        hasTetherOperation ||
+        backend == null) {
+      return;
+    }
     final action = ++_tetherAction;
-    _tetherRequested = true;
-    tetherNotice = null;
+    _setupPending = false;
     error = null;
     try {
       await backend.startCanonTether();
+      if (action == _tetherAction) _readOnlyAfterError = false;
     } catch (e) {
       if (!_closed && action == _tetherAction) {
-        _tetherRequested = backend.canonTetherPhase != CanonTetherPhase.idle;
-        _report('机身快门实验准备失败 · $e');
+        _readOnlyAfterError = true;
+        log('启用机身快门失败 · $e');
       }
     } finally {
       _refresh();
     }
   }
 
-  Future<void> stopBodyShutterExperiment({bool background = false}) async {
-    final backend = usb;
-    if (backend == null || _closed) return;
-    final phase = backend.canonTetherPhase;
-    if (phase == CanonTetherPhase.idle || phase == CanonTetherPhase.stopping) {
-      return;
+  Future<void> retryBodyShutter() async {
+    if (!canRetryBodyShutter) return;
+    _readOnlyAfterError = false;
+    _setupPending = true;
+    if (_tetherPhase == CanonTetherPhase.cleanupFailed) {
+      await _stopBeforeRestart();
+    } else {
+      await _enableBodyShutterIfPending();
     }
-    if (background && phase == CanonTetherPhase.cleanupFailed) return;
+  }
+
+  Future<void> suspendBodyShutter() async {
+    if (_tetherPhase == CanonTetherPhase.active ||
+        _tetherPhase == CanonTetherPhase.starting) {
+      _setupPending = true;
+      await _stopBeforeRestart();
+    }
+  }
+
+  Future<void> _stopBeforeRestart() async {
+    final backend = usb;
+    if (backend == null || _closed || disconnecting) return;
     final action = ++_tetherAction;
     error = null;
     try {
       await backend.stopCanonTether();
-      if (!_closed && action == _tetherAction) {
-        _tetherRequested = false;
-        tetherNotice = background
-            ? '应用进入后台，本轮实验已结束。'
-            : phase == CanonTetherPhase.starting
-            ? '已取消实验准备。'
-            : '本轮实验已结束，可保持连接继续读卡。';
-        log(tetherNotice!);
-      }
+      if (action == _tetherAction) await _enableBodyShutterIfPending();
     } catch (e) {
-      if (!_closed && action == _tetherAction) _report('结束机身快门实验失败 · $e');
+      if (!_closed && action == _tetherAction) {
+        _setupPending = false;
+        _readOnlyAfterError = true;
+        log('退出联机拍摄失败 · $e');
+      }
     } finally {
       _refresh();
     }
@@ -279,6 +314,7 @@ class Workspace extends ChangeNotifier {
     } finally {
       if (command == _commandId) {
         busy = false;
+        unawaited(_enableBodyShutterIfPending());
         _refresh();
       }
     }
@@ -306,7 +342,10 @@ class Workspace extends ChangeNotifier {
   });
 
   Future<void> connectDevice(CameraDevice device) => _command(() async {
-    if (isUsb && !device.isMock) await camera.connect(device);
+    if (!isUsb || device.isMock) return;
+    _selectedBodyId = device.supportsCanonBodyShutter ? device.id : null;
+    _readOnlyAfterError = false;
+    await camera.connect(device);
   });
 
   Future<void> disconnect() => _endSession(stopDetectionOnly: false);
@@ -328,6 +367,11 @@ class Workspace extends ChangeNotifier {
     final backend = usb;
     if (stopDetectionOnly && backend == null) return;
     disconnecting = true;
+    _selectedBodyId = null;
+    _readOnlyAfterError = false;
+    _setupPending = false;
+    ++_tetherAction;
+    tetherNotice = null;
     usbStopNotice = null;
     if (backend != null) _clearCatalog();
     _commandId++;
@@ -342,7 +386,7 @@ class Workspace extends ChangeNotifier {
           try {
             await camera.disconnect();
             if (backend != null) {
-              usbStopNotice = '系统已确认关闭读卡会话，USB 设备检测已停止。';
+              usbStopNotice = '系统已确认关闭相机会话，USB 设备检测已停止。';
             }
           } on CameraException catch (e) {
             if (backend == null || e.code != 'notOpen') rethrow;

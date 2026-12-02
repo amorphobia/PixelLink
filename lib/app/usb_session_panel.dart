@@ -9,12 +9,12 @@ String usbStatus(Workspace w) {
     IosCameraPhase.idle => w.usbStopNotice ?? 'USB 检测尚未启动',
     IosCameraPhase.authorizing => '正在请求相机访问权限',
     IosCameraPhase.waiting =>
-      usb.devices.isEmpty ? '正在等待系统识别 USB 相机' : '选择相机以读取存储卡',
+      usb.devices.isEmpty ? '正在等待系统识别 USB 相机' : '选择要连接的相机',
     IosCameraPhase.connecting => '正在打开相机会话',
     IosCameraPhase.reading => '正在读取相机存储卡',
     IosCameraPhase.ready => w.catalogLoading ? '正在读取相机目录' : 'USB 相机已连接',
     IosCameraPhase.releasing =>
-      usb.pendingDevice == null ? '正在停止 USB 检测' : '正在关闭读卡会话并停止 USB 检测',
+      usb.pendingDevice == null ? '正在停止 USB 检测' : '正在关闭相机会话并停止 USB 检测',
     IosCameraPhase.releaseFailed =>
       usb.pendingDevice == null ? '停止 USB 检测失败' : '断开相机未完成',
     IosCameraPhase.denied => '相机访问权限被拒绝，请检查 iOS 设置后重试',
@@ -101,7 +101,10 @@ class UsbSessionPanel extends StatelessWidget {
                   title: Text(found.model),
                   subtitle: Text(
                     [
-                      '读取存储卡 · USB 设备 ${index + 1}',
+                      if (found.supportsCanonBodyShutter)
+                        '连接后将请求 iOS 相机控制权限，以启用机身快门。\nUSB 设备 ${index + 1}'
+                      else
+                        '读取存储卡 · USB 设备 ${index + 1}',
                       if (found.vendorId != null && found.productId != null)
                         '${_hex(found.vendorId!)}:${_hex(found.productId!)}',
                     ].join(' · '),

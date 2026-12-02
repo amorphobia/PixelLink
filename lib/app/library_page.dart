@@ -27,7 +27,7 @@ class LibraryPage extends StatelessWidget {
                   Text(
                     workspace.isUsb
                         ? workspace.catalogLoaded
-                              ? '相机目录 · ${photos.length} 个文件'
+                              ? '相机文件 · ${photos.length} 个'
                               : usbStatus(workspace)
                         : workspace.camera.connected
                         ? '模拟存储卡 · ${photos.length} 张照片'
@@ -130,7 +130,7 @@ class LibraryPage extends StatelessWidget {
                 leading: const Icon(Icons.insert_drive_file_outlined),
                 title: Text(photo.name),
                 subtitle: Text(
-                  '${photo.format.name.toUpperCase()} · ${photoSize(photo)}\n${photoDate(photo)}',
+                  '${usbPhotoSource(photo)} · ${photo.format.name.toUpperCase()} · ${photoSize(photo)}\n${photoDate(photo)}',
                 ),
                 trailing: workspace.canPreview
                     ? const Icon(Icons.chevron_right)

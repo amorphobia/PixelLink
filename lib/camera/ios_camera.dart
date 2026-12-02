@@ -57,17 +57,16 @@ class IosCameraBackend implements CameraBackend {
   IosCameraPhase _phase = IosCameraPhase.idle;
 
   IosCameraPhase get phase => _phase;
-  bool get canStartCanonTether =>
-      connected && device?.vendorId == 0x04a9 && device?.productId == 0x3218;
+  bool get canStartCanonTether => device?.supportsCanonBodyShutter == true;
   CanonTetherPhase get canonTetherPhase =>
       _tether?.phase ?? CanonTetherPhase.idle;
   int get canonObjectEvents => _tether?.handles.length ?? 0;
   List<CameraPhoto> get canonNewPhotos =>
-      List.unmodifiable(_tether?.added ?? const <CameraPhoto>[]);
+      List.unmodifiable(_tether?.added.values ?? const <CameraPhoto>[]);
   String? get canonTetherError => _tether?.error?.message;
   String? get canonTetherErrorCode => _tether?.error?.code;
 
-  /// Called only from the operator's explicit experimental-mode control.
+  /// Called after the user selects a supported body, or retries its setup.
   Future<void> startCanonTether() {
     final session = _session;
     if (!canStartCanonTether || session == null || _disposed) {
@@ -294,7 +293,7 @@ class IosCameraBackend implements CameraBackend {
   }) {
     final old = _session;
     if (_tether != null && canonTetherPhase != CanonTetherPhase.idle) {
-      _emit(CameraEventKind.diagnostic, 'USB 会话结束，已停止联机实验监听；相机设置的恢复情况未确认');
+      _emit(CameraEventKind.diagnostic, 'USB 会话结束，已停止联机监听，机身模式的恢复情况未确认');
     }
     _tether?.interrupt(error);
     _tether = null;
@@ -583,7 +582,7 @@ class IosCameraBackend implements CameraBackend {
       if (tether != null && tether.observe(photos)) {
         _emit(
           CameraEventKind.diagnostic,
-          'ImageCaptureCore 目录已新增 ${tether.added.length} 个文件',
+          '联机拍摄已识别 ${tether.added.length} 个新增文件',
         );
       }
       return List.unmodifiable(photos);
@@ -745,5 +744,7 @@ CameraPhoto _parsePhoto(Object? raw, int session) {
     capturedAt: wallTime,
     cameraFileDate: fileDate,
     byteLength: size,
+    byteLengthKnown: raw['byteLengthKnown'] != false,
+    fromCanonObject: raw['fromCanonObject'] == true,
   );
 }

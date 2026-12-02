@@ -94,7 +94,9 @@ class CameraPage extends StatelessWidget {
           BodyShutterPanel(workspace: workspace),
           const SizedBox(height: 16),
         ],
-        if (workspace.isUsb && workspace.latest == null)
+        if (workspace.usb?.canStartCanonTether == true)
+          preview
+        else if (workspace.isUsb && workspace.latest == null)
           controls
         else
           LayoutBuilder(
@@ -143,9 +145,10 @@ class _UsbRecentFile extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('最近的存储卡文件', style: Theme.of(context).textTheme.titleMedium),
+            Text('最近的相机文件', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 8),
             Text(file.name),
+            Text(usbPhotoSource(file)),
             Text(
               '${file.format.name.toUpperCase()} · ${photoSize(file)} · ${photoDate(file)}',
             ),

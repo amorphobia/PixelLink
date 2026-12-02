@@ -11,22 +11,18 @@ class BodyShutterPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final usb = workspace.usb!;
     final phase = usb.canonTetherPhase;
-    final files = usb.canonNewPhotos;
     final detail = switch (phase) {
-      CanonTetherPhase.idle =>
-        workspace.tetherNotice ?? '开始后将检查 iOS 相机控制权限，并向这台 Kiss X5 请求联机拍摄模式。',
-      CanonTetherPhase.starting => '正在检查控制权限、申请联机模式并核对存储目标。准备期间请先不要按机身快门。',
-      CanonTetherPhase.active =>
-        '相机已接受联机模式，当前存储目标为相机卡。请保持 USB 连接，用光学取景器拍两张照片，再核对下方记录。',
-      CanonTetherPhase.stopping => '正在结束实验，等待退出结果。请先不要按机身快门。',
-      CanonTetherPhase.cleanupFailed =>
-        '机身尚未确认完成退出。请重试结束实验；如 USB 会话无法恢复，可拔插后重新检测。',
+      CanonTetherPhase.idle
+          when usb.canonTetherErrorCode == 'permissionDenied' =>
+        'iOS 未允许控制相机。仍可浏览照片和查看预览。在 iOS 设置中允许控制相机后可重试。',
+      CanonTetherPhase.idle when workspace.bodyShutterNeedsRetry =>
+        '机身快门尚未就绪。仍可浏览照片和查看预览。',
+      CanonTetherPhase.idle => '读完相机目录后将启用机身快门。',
+      CanonTetherPhase.starting => '正在检查相机控制权限和存储目标，请稍候。',
+      CanonTetherPhase.active => '保持 USB 连接，可用光学取景器连续按机身快门。照片保存在相机卡上，也可在照片页查看。',
+      CanonTetherPhase.stopping => '正在等待相机退出联机拍摄模式。',
+      CanonTetherPhase.cleanupFailed => '相机尚未确认退出联机拍摄模式。重试可恢复机身快门，也可断开相机。',
     };
-    final showResults =
-        phase == CanonTetherPhase.active ||
-        phase == CanonTetherPhase.stopping ||
-        phase == CanonTetherPhase.cleanupFailed ||
-        workspace.tetherNotice != null;
     return Card.outlined(
       margin: EdgeInsets.zero,
       child: Padding(
@@ -34,46 +30,29 @@ class BodyShutterPanel extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('机身快门实验', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              phase == CanonTetherPhase.active ? '机身快门已就绪' : '机身快门',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 6),
             Text(detail),
-            if (usb.canonTetherError case final message?)
-              Text(
-                usb.canonTetherErrorCode == 'permissionDenied'
-                    ? 'iOS 未允许控制相机。仍可使用存储卡浏览。\n$message'
-                    : message,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
-            if (showResults) ...[
+            if (phase == CanonTetherPhase.active) ...[
               const SizedBox(height: 12),
-              Text('Canon 对象通知 · ${usb.canonObjectEvents}'),
-              Text('存储卡目录新增 · ${files.length} 个文件'),
-              for (final file in files.take(3)) Text(file.name),
-              if (files.length > 3) const Text('完整文件列表见照片页。'),
+              Text('相机对象通知 · ${usb.canonObjectEvents}'),
+              Text('本次联机新增 · ${usb.canonNewPhotos.length} 个文件'),
             ],
-            const SizedBox(height: 10),
-            if (phase == CanonTetherPhase.idle)
+            if (workspace.bodyShutterNeedsRetry &&
+                (phase == CanonTetherPhase.idle ||
+                    phase == CanonTetherPhase.cleanupFailed)) ...[
+              const SizedBox(height: 10),
               FilledButton.tonalIcon(
-                onPressed: workspace.canBeginTether
-                    ? workspace.startBodyShutterExperiment
+                onPressed: workspace.canRetryBodyShutter
+                    ? workspace.retryBodyShutter
                     : null,
-                icon: const Icon(Icons.science_outlined),
-                label: const Text('开始机身快门实验'),
-              )
-            else
-              OutlinedButton.icon(
-                onPressed:
-                    phase == CanonTetherPhase.stopping ||
-                        workspace.disconnecting
-                    ? null
-                    : workspace.stopBodyShutterExperiment,
-                icon: const Icon(Icons.stop_circle_outlined),
-                label: Text(switch (phase) {
-                  CanonTetherPhase.starting => '取消实验准备',
-                  CanonTetherPhase.cleanupFailed => '重试结束实验',
-                  _ => '结束机身快门实验',
-                }),
+                icon: const Icon(Icons.refresh),
+                label: const Text('重试启用机身快门'),
               ),
+            ],
           ],
         ),
       ),

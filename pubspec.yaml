@@ -1,7 +1,7 @@
 name: pixellink
 description: A DSLR companion with iOS USB camera browsing and an offline Canon simulator.
 publish_to: none
-version: 0.1.0+4
+version: 0.1.0+5
 
 environment:
   sdk: ^3.14.0

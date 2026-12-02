@@ -158,7 +158,7 @@ final class USBCameraBrowser: NSObject, FlutterPlugin, FlutterStreamHandler, ICD
     case "startCanonTether", "stopCanonTether":
       guard let active = session, active.isReady, active.token == token,
             let id = args["experiment"] as? Int, id > 0 else {
-        result(FlutterError(code: "disconnected", message: "USB 会话或实验编号无效",
+        result(FlutterError(code: "disconnected", message: "USB 会话或联机拍摄请求已失效",
                             details: ["cleanupRequired": false])); return
       }
       if call.method == "startCanonTether" {

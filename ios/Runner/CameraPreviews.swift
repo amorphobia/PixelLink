@@ -144,7 +144,7 @@ final class CameraPreviews {
     }
   }
 
-  private static func jpegPreview(_ data: Data, pixels: Int) -> Data? {
+  static func jpegPreview(_ data: Data, pixels: Int) -> Data? {
     let openOptions = [kCGImageSourceShouldCache: false] as CFDictionary
     guard let source = CGImageSourceCreateWithData(data as CFData, openOptions),
           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],

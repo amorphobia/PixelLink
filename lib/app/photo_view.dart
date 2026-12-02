@@ -19,7 +19,12 @@ String photoDate(CameraPhoto photo) {
 }
 
 String photoSize(CameraPhoto photo) =>
-    photo.byteLength > 0 ? '${photo.byteLength} B' : '大小未知';
+    photo.byteLengthKnown && photo.byteLength > 0
+    ? '${photo.byteLength} B'
+    : '大小未知';
+
+String usbPhotoSource(CameraPhoto photo) =>
+    photo.fromCanonObject ? '相机对象信息（EOS/PTP）' : '相机存储卡目录';
 
 class PhotoImage extends StatefulWidget {
   const PhotoImage({
@@ -131,9 +136,12 @@ void openPhoto(BuildContext context, Workspace workspace, CameraPhoto photo) {
             child: ListenableBuilder(
               listenable: workspace,
               builder: (context, _) {
+                final current = workspace.photos
+                    .where((p) => p.id == photo.id)
+                    .firstOrNull;
                 if (!camera.connected ||
                     generation != workspace.sessionGeneration ||
-                    !workspace.photos.any((p) => p.id == photo.id)) {
+                    current == null) {
                   return const Center(
                     child: Text(
                       '此照片已离开当前相机会话。',
@@ -148,9 +156,9 @@ void openPhoto(BuildContext context, Workspace workspace, CameraPhoto photo) {
                         maxScale: 8,
                         child: PhotoImage(
                           camera: camera,
-                          photo: photo,
+                          photo: current,
                           loadPreview: workspace.isUsb
-                              ? () => workspace.readUsbPreview(photo, owner)
+                              ? () => workspace.readUsbPreview(current, owner)
                               : null,
                         ),
                       ),
@@ -158,7 +166,7 @@ void openPhoto(BuildContext context, Workspace workspace, CameraPhoto photo) {
                     Padding(
                       padding: const EdgeInsets.all(16),
                       child: Text(
-                        '${camera.device?.isMock == false ? "相机预览  ·  " : ""}${photo.format.name.toUpperCase()}  ·  ${photoSize(photo)}  ·  ${photoDate(photo)}',
+                        '${workspace.isUsb ? "${usbPhotoSource(current)}  ·  " : ""}${current.format.name.toUpperCase()}  ·  ${photoSize(current)}  ·  ${photoDate(current)}',
                         style: const TextStyle(color: Colors.white70),
                       ),
                     ),
